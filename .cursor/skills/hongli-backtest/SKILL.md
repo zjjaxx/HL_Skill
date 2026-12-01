@@ -32,8 +32,8 @@ opencli doctor   # browser 抓东财前必须绿
 
 ```
 - [ ] 1. 查 30Y 国债收益率（browser DOM：中美国债页 zmgzsyl.html）
-- [ ] 2. 东财条件选股粗筛：总市值>500亿 且 最新股息率(TTM)≥2×30Y 且行业白名单
-- [ ] 3. 对每只候选：策略信号 + 多账号回测——粗筛只用东财股息，报告不展示策略股息率
+- [ ] 2. 东财条件选股粗筛：总市值>500亿 且行业白名单预筛，再用上一完成派息年重算股息率≥2×30Y（勿直接信东财「最新股息率」字段）
+- [ ] 3. 对每只候选：策略信号 + 多账号回测——粗筛用重算东财TTM股息，报告不展示策略股息率
 - [ ] 4. 每只股票落 JSON；写详细 REPORT.md（买点置顶 + 条件拆解 + 回测轮次）
 ```
 
@@ -91,7 +91,7 @@ python scripts/run_pipeline.py --skip-browser --seed 601318 --mode multi
 2. **可量化逻辑只许改 `scripts/`**，不要把规则只写在对话里。
 3. **默认主入口** `run_today_scan.py`：国债 → xuangu(东财股息) → 每票策略 → 买点置顶。
 4. **国债必须真实抓取**：API 优先、失败继续重试（可再走 browser）；抓不到就报错退出，**禁止** `--bond-demo` / 固定 2.5% / 静默默认值。
-5. 粗筛用东财 TTM；报告只展示 `em_div_yield_pct`，不写策略股息率字段。
+5. 粗筛用与策略相同的上一完成派息年重算股息（纠正条件选股字段对一年多派低估，及一派↔多派切换误算）；报告只展示 `em_div_yield_pct`，不写策略股息率字段。
 6. 每票默认跑多账号回测（`--n 0` 按需建户；`--n N` 固定账号数；`--skip-backtest` 可跳过）。
 7. browser：session `hongli-em`；`browser` 子命令不要加 `-f json`。
 8. 价格口径：技术指标用**前复权**；成交/派息入账用**不复权**。
@@ -101,7 +101,7 @@ python scripts/run_pipeline.py --skip-browser --seed 601318 --mode multi
 
 - `config.py` — 参数常量
 - `fetch_bond_yield.py` — 东财 API 抓 30Y（失败再 browser DOM）；**禁止 demo/默认值**
-- `screen_xuangu.py` — 条件选股：市值>500亿 + 东财最新股息率≥2×30Y + 行业白名单
+- `screen_xuangu.py` — 条件选股：市值>500亿 + 行业白名单预筛 + 上一完成派息年股息≥2×30Y
 - `run_today_scan.py` — **今日扫描主入口**
 - `build_features.py` / `signals.py` / `fundamental.py` / `dividend_yield.py` — 策略复算
 - `fetch_baostock.py` — 日线 qfq/raw、分红
@@ -109,7 +109,7 @@ python scripts/run_pipeline.py --skip-browser --seed 601318 --mode multi
 
 ## 验收
 
-- 粗筛候选均满足：市值>500亿 且 东财最新股息率≥2×30Y 且行业白名单（银行/保险/证券/电力/电信/铁路公路/燃气/油气；剔航运白酒等）
+- 粗筛候选均满足：市值>500亿 且 上一完成派息年股息率≥2×30Y 且行业白名单（银行/保险/证券/电力/电信/铁路公路/燃气/油气；剔航运白酒等）
 - 每只候选有 `output/features_{code}.csv`
 - 仅输出 `REPORT.md`：有今日买点才写第1节；第2节覆盖全部粗筛股及历史回测表
 - 买入日须同时：硬门槛(含分位≥80%) + 价≤当月forming中轨 + 周%b≤0.30 + 日低>中轨且 0.5<%b≤0.8
