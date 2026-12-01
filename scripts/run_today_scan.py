@@ -183,12 +183,32 @@ def _snapshot_from_row(row: pd.Series | None) -> dict:
     }
 
 
+def _sanitize_sell_legs(legs) -> list[dict]:
+    out: list[dict] = []
+    for leg in legs or []:
+        out.append(
+            {
+                "date": leg.get("date"),
+                "reason": leg.get("reason"),
+                "shares": _safe_float(leg.get("shares")),
+                "price": _safe_float(leg.get("price")),
+                "amount": _safe_float(leg.get("amount")),
+                "gain_pct": _safe_float(leg.get("gain_pct")),
+                "remain_shares": _safe_float(leg.get("remain_shares")),
+                "remain_pct": _safe_float(leg.get("remain_pct")),
+            }
+        )
+    return out
+
+
 def _enrich_round(r: dict, feat: pd.DataFrame) -> dict:
     snap = _snapshot_from_row(_feat_row_on(feat, r.get("entry_date")))
+    status = r.get("status") or ("open" if not r.get("exit_date") else "closed")
     return {
         "account": r.get("account"),
         "entry_date": r.get("entry_date"),
         "exit_date": r.get("exit_date"),
+        "status": status,
         "cost": _safe_float(r.get("cost")),
         "pnl": _safe_float(r.get("pnl")),
         "pnl_pct": _safe_float(r.get("pnl_pct")),
@@ -197,6 +217,13 @@ def _enrich_round(r: dict, feat: pd.DataFrame) -> dict:
         "max_drawdown_pct": _safe_float(r.get("max_drawdown_pct")),
         "recovered": bool(r.get("recovered")),
         "days_entry_to_recover": r.get("days_entry_to_recover"),
+        "sell_legs": _sanitize_sell_legs(r.get("sell_legs")),
+        "remain_shares": _safe_float(r.get("remain_shares")),
+        "remain_pct": _safe_float(r.get("remain_pct")),
+        "mark_price": _safe_float(r.get("mark_price")),
+        "mark_gain_pct": _safe_float(r.get("mark_gain_pct")),
+        "entry_price": _safe_float(r.get("entry_price")),
+        "entry_shares": _safe_float(r.get("entry_shares")),
         "div_yield_pct": snap.get("div_yield_pct"),
         "pct_b": snap.get("pct_b"),
         "w_pct_b": snap.get("w_pct_b"),
@@ -225,6 +252,7 @@ def run_backtest(feat: pd.DataFrame, code: str, start: str, end: str, n_accounts
         auto_n = n_accounts
     summary = summarize_rounds(result.get("rounds", []))
     rounds = [_enrich_round(r, feat) for r in (result.get("rounds") or [])]
+    n_open = int(result.get("n_open") or sum(1 for r in rounds if r.get("status") == "open"))
     return {
         "framework": "multi_account",
         "auto_n": int(auto_n),
@@ -236,6 +264,7 @@ def run_backtest(feat: pd.DataFrame, code: str, start: str, end: str, n_accounts
         "miss_busy": int(result.get("miss_busy") or 0),
         "miss_month": int(result.get("miss_month") or 0),
         "n_rounds": int(result.get("n_rounds") or 0),
+        "n_open": n_open,
         "summary": summary,
         "rounds": rounds,
     }
@@ -318,15 +347,63 @@ def _write_detail_block(lines: list[str], r: dict) -> None:
     )
 
 
+_SELL_REASON_LABELS = {
+    "week_upper": "周上轨",
+    "month_upper": "月上轨",
+    "clear": "清仓",
+}
+
+
+def _sell_reason_label(reason: str | None) -> str:
+    if not reason:
+        return "卖出"
+    if reason in _SELL_REASON_LABELS:
+        return _SELL_REASON_LABELS[reason]
+    if reason.startswith("yield_le_"):
+        return f"分位≤{reason.rsplit('_', 1)[-1]}"
+    return str(reason)
+
+
+def _fmt_gain_pct(gain_pct) -> str:
+    if gain_pct is None:
+        return "-"
+    try:
+        return f"{float(gain_pct) * 100:+.2f}%"
+    except (TypeError, ValueError):
+        return "-"
+
+
+def _fmt_remain_pct(remain_pct) -> str:
+    if remain_pct is None:
+        return "-"
+    try:
+        return f"{float(remain_pct) * 100:.0f}%"
+    except (TypeError, ValueError):
+        return "-"
+
+
+def _is_open_round(rr: dict) -> bool:
+    return (rr.get("status") == "open") or (not rr.get("exit_date"))
+
+
+def _fmt_round_status(rr: dict) -> str:
+    if _is_open_round(rr):
+        return "持有中"
+    return f"已清仓 {rr.get('exit_date')}" if rr.get("exit_date") else "已清仓"
+
+
 def _round_row_cells(rr: dict, *, with_stock: bool = False, code: str = "", name: str = "") -> str:
     recover = rr.get("days_entry_to_recover")
     recover_s = "-" if recover is None else str(recover)
     prefix = ""
     if with_stock:
         prefix = f"| {code} | {name or '-'} "
+    pnl_label = _pct(rr.get("pnl_pct"))
+    if _is_open_round(rr):
+        pnl_label = f"{pnl_label}(持有)"
     return (
         f"{prefix}| {rr.get('entry_date') or '-'} |"
-        f" {rr.get('exit_date') or '-'} |"
+        f" {_fmt_round_status(rr)} |"
         f" {_fmt(rr.get('div_yield_pct'))}% |"
         f" {_fmt(rr.get('pct_b'), 3)} |"
         f" {_fmt(rr.get('w_pct_b'), 3)} |"
@@ -339,12 +416,63 @@ def _round_row_cells(rr: dict, *, with_stock: bool = False, code: str = "", name
         f" {_cond_mark(rr.get('cashflow_ok'))} |"
         f" {_cond_mark(rr.get('cap_ok'))} |"
         f" {_fmt(rr.get('cost'), 0)} |"
-        f" {_pct(rr.get('pnl_pct'))} |"
+        f" {pnl_label} |"
         f" {_fmt(rr.get('max_capital_dd_amt'), 0)}"
         f" ({_pct(rr.get('max_capital_dd_pct'))}) |"
         f" {recover_s} |"
         f" {_pct(rr.get('max_drawdown_pct'))} |"
     )
+
+
+def _write_sell_legs_table(lines: list[str], rr: dict, *, heading: str) -> None:
+    """轮次下独立小表：卖出时间 / 原因 / 卖出价(不复权) / 涨幅 / 剩余持仓。"""
+    lines.append(f"**{heading}**")
+    lines.append("")
+    lines.append("| 卖出时间 | 原因 | 卖出价 | 涨幅 | 剩余持仓 |")
+    lines.append("|---|---|---:|---:|---:|")
+    for leg in rr.get("sell_legs") or []:
+        lines.append(
+            f"| {leg.get('date') or '-'} |"
+            f" {_sell_reason_label(leg.get('reason'))} |"
+            f" {_fmt(leg.get('price'))} |"
+            f" {_fmt_gain_pct(leg.get('gain_pct'))} |"
+            f" {_fmt_remain_pct(leg.get('remain_pct'))} |"
+        )
+    if _is_open_round(rr):
+        # 未卖出：无卖出价；涨幅按期末市价相对买入价估算
+        lines.append(
+            f"| 持有中 |"
+            f" 未清仓 |"
+            f" - |"
+            f" {_fmt_gain_pct(rr.get('mark_gain_pct'))} |"
+            f" {_fmt_remain_pct(rr.get('remain_pct'))} |"
+        )
+    elif not (rr.get("sell_legs") or []):
+        lines.append(f"| {rr.get('exit_date') or '-'} | - | - | - | 0% |")
+    lines.append("")
+
+
+def _write_rounds_sell_details(
+    lines: list[str],
+    rounds: list[dict],
+    *,
+    with_stock: bool = False,
+) -> None:
+    if not rounds:
+        return
+    lines.append("##### 分批卖出明细")
+    lines.append("")
+    for rr in rounds:
+        entry = rr.get("entry_date") or "-"
+        px = rr.get("entry_price")
+        px_s = f" · 成交价 {_fmt(px)}" if px is not None else ""
+        if with_stock:
+            code = rr.get("code") or ""
+            name = rr.get("name") or ""
+            heading = f"{code} {name} · 买点 {entry}{px_s}"
+        else:
+            heading = f"买点 {entry}{px_s}"
+        _write_sell_legs_table(lines, rr, heading=heading)
 
 
 def _write_history_table(lines: list[str], bt: dict | None) -> None:
@@ -358,18 +486,20 @@ def _write_history_table(lines: list[str], bt: dict | None) -> None:
         return
     rounds = bt.get("rounds") or []
     sm = bt.get("summary") or {}
+    n_open = int(bt.get("n_open") or sum(1 for r in rounds if r.get("status") == "open"))
     lines.append(
         f"按需建户 N=**{bt.get('auto_n')}** · 轮次 **{bt.get('n_rounds')}**"
+        f"（持有中 {n_open}）"
         f" · 胜率 {_pct(sm.get('win_rate'))}"
         f" · 平均收益 {_pct(sm.get('avg_pnl_pct'))}"
         f" · miss_month={bt.get('miss_month')}"
     )
     lines.append("")
     if not rounds:
-        lines.append("_无完成轮次。_")
+        lines.append("_无回测轮次。_")
         return
     lines.append(
-        "| 买点 | 卖出 | 买入股息率 | 日%b | 周%b | 价/月中 | 硬 | ≥2×30Y | 分位 |"
+        "| 买点 | 状态 | 买入股息率 | 日%b | 周%b | 价/月中 | 硬 | ≥2×30Y | 分位 |"
         " 连分 | 分红稳 | 现金流 | 市值 | 本金 | 收益率 | 最大亏损本金 | 回本天数 | 最大回撤 |"
     )
     lines.append(
@@ -377,10 +507,12 @@ def _write_history_table(lines: list[str], bt: dict | None) -> None:
     )
     for rr in rounds:
         lines.append(_round_row_cells(rr, with_stock=False))
+    lines.append("")
+    _write_rounds_sell_details(lines, rounds, with_stock=False)
 
 
 def collect_rounds_with_stock(all_rows: list[dict]) -> list[dict]:
-    """Flatten completed rounds across stocks for the summary table."""
+    """Flatten rounds across stocks for the summary table（含持有中）。"""
     rows: list[dict] = []
     for r in all_rows:
         if r.get("error"):
@@ -407,11 +539,12 @@ def _write_all_rounds_table(lines: list[str], all_rows: list[dict]) -> None:
         lines.append("")
         return
     n_stocks = len({r.get("code") for r in rounds})
+    n_open = sum(1 for r in rounds if r.get("status") == "open" or not r.get("exit_date"))
     pnls = [r.get("pnl_pct") for r in rounds if r.get("pnl_pct") is not None]
     dds = [r.get("max_capital_dd_pct") for r in rounds if r.get("max_capital_dd_pct") is not None]
     wins = [p for p in pnls if p > 0]
     lines.append(
-        f"共 **{len(rounds)}** 轮 · 覆盖 **{n_stocks}** 只股票"
+        f"共 **{len(rounds)}** 轮（持有中 **{n_open}**） · 覆盖 **{n_stocks}** 只股票"
         f" · 胜率 {_pct(len(wins) / len(pnls) if pnls else None)}"
         f" · 平均收益 {_pct(sum(pnls) / len(pnls) if pnls else None)}"
         f" · 平均本金浮亏 {_pct(sum(dds) / len(dds) if dds else None)}"
@@ -419,7 +552,7 @@ def _write_all_rounds_table(lines: list[str], all_rows: list[dict]) -> None:
     )
     lines.append("")
     lines.append(
-        "| 代码 | 名称 | 买点 | 卖出 | 买入股息率 | 日%b | 周%b | 价/月中 | 硬 | ≥2×30Y | 分位 |"
+        "| 代码 | 名称 | 买点 | 状态 | 买入股息率 | 日%b | 周%b | 价/月中 | 硬 | ≥2×30Y | 分位 |"
         " 连分 | 分红稳 | 现金流 | 市值 | 本金 | 收益率 | 最大亏损本金 | 回本天数 | 最大回撤 |"
     )
     lines.append(
@@ -435,6 +568,7 @@ def _write_all_rounds_table(lines: list[str], all_rows: list[dict]) -> None:
             )
         )
     lines.append("")
+    _write_rounds_sell_details(lines, rounds, with_stock=True)
 
 
 def _write_stock_section(lines: list[str], r: dict, *, heading: str) -> None:
