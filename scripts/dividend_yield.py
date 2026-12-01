@@ -68,29 +68,42 @@ def normalize_dividends(raw: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
-def _year_periods(year_df: pd.DataFrame) -> list[float]:
-    """同一自然年内按除权日排序的各期现金派息（元/股）。"""
+def _year_period_table(year_df: pd.DataFrame) -> pd.DataFrame:
+    """同一自然年内按除权日聚合：ex_date, cash_ps。"""
     if year_df.empty:
-        return []
-    g = (
+        return pd.DataFrame(columns=["ex_date", "cash_ps"])
+    return (
         year_df.sort_values("ex_date")
         .groupby("ex_date", as_index=False)["cash_ps"]
         .sum()
     )
-    return [float(x) for x in g["cash_ps"].tolist()]
+
+
+def _year_periods(year_df: pd.DataFrame) -> list[float]:
+    """同一自然年内按除权日排序的各期现金派息（元/股）。"""
+    return [float(x) for x in _year_period_table(year_df)["cash_ps"].tolist()]
+
+
+# 一派→多派：距上一笔「唯一年派」不足该间隔，视为新周期首期未完成
+_SPLIT_MAX_GAP_DAYS = 240  # ~8 个月；正常年派间隔约 365 天
+# 多派→一派：今年唯一一期已达去年合计该比例 → 视为合并后的年报息（防双计）
+_MERGE_FRAC = 0.60
 
 
 def trailing_year_dividend(divs: pd.DataFrame, asof: pd.Timestamp | date) -> float:
     """
-    完整一年每股股息（自然年期次拼接口径）。
+    上一完成派息年每股股息（期次模板，非滚动 365 天）。
 
-    按「期次」对齐，不用死板同月份——避免年报/中报除权月漂移时
-    把去年年报与今年年报叠成两份（如平安 2021-04 → 2022-06）。
+    模板 N = 上一自然年派息次数：
+    - 今年已派次数 < N：期次拼接——第 i 期用今年已派，否则用去年第 i 期
+      （例：去年两派、今年只到中期 → 今年中期 + 去年末期）
+    - 今年已派次数 == N：用今年 N 期合计（一轮已对齐完成）
+    - 今年已派次数 > N：节奏变密，用今年已派合计（新完成派息年）
 
-    规则对齐策略文案第 3 点：
-    - 以上一日历年派息期数/顺序为模板（一年两派 = 2 期）
-    - 第 i 期：今年已派第 i 次 → 用今年；否则用去年第 i 次
-    - 今年期数多于去年 → 多出的期次额外计入
+    切换特例：
+    - 一派→多派：N=1 且今年仅 1 期，但距去年唯一除权日 < ~8 个月
+      → 新周期未完成，仍用去年那一期（如招行 2026 上半年）
+    - 多派→一派：今年仅 1 期且金额 ≥ 去年合计 60% → 只用今年，避免拼上去年剩余期
     """
     asof = pd.Timestamp(asof)
     if divs.empty:
@@ -113,18 +126,39 @@ def trailing_year_dividend(divs: pd.DataFrame, asof: pd.Timestamp | date) -> flo
         y = complete[-1]
         return float(sum(_year_periods(d.loc[d["year"] == y])))
 
-    last_ps = _year_periods(last)
-    curr_ps = _year_periods(curr)
+    last_tbl = _year_period_table(last)
+    curr_tbl = _year_period_table(curr)
+    last_ps = [float(x) for x in last_tbl["cash_ps"].tolist()]
+    curr_ps = [float(x) for x in curr_tbl["cash_ps"].tolist()]
+    n_last = len(last_ps)
+    n_curr = len(curr_ps)
+    last_sum = float(sum(last_ps))
+    curr_sum = float(sum(curr_ps))
 
+    # 一派→多派未完成：短间隔的「第 2 次」其实是新周期中期息
+    if n_last == 1 and n_curr == 1:
+        last_ex = pd.Timestamp(last_tbl["ex_date"].iloc[0])
+        curr_ex = pd.Timestamp(curr_tbl["ex_date"].iloc[0])
+        if (curr_ex - last_ex).days < _SPLIT_MAX_GAP_DAYS:
+            return last_sum
+
+    # 今年期数已超过去年模板 → 新完成派息年 = 今年合计
+    if n_curr > n_last:
+        return curr_sum
+
+    # 多派→一派：合并年报息，勿再拼去年剩余期
+    if n_last >= 2 and n_curr == 1 and curr_ps[0] >= last_sum * _MERGE_FRAC:
+        return curr_sum
+
+    # 标准完成派息年：按去年 N 期模板拼接
+    # n_curr < N  → 今年已派 + 去年未到的期（如今年中期 + 去年末期）
+    # n_curr == N → 今年 N 期合计
     total = 0.0
-    for i, last_amt in enumerate(last_ps):
-        if i < len(curr_ps):
+    for i in range(n_last):
+        if i < n_curr:
             total += curr_ps[i]
         else:
-            total += last_amt
-    if len(curr_ps) > len(last_ps):
-        total += sum(curr_ps[len(last_ps) :])
-
+            total += last_ps[i]
     return float(total)
 
 
