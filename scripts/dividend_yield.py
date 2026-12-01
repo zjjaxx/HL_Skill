@@ -86,8 +86,14 @@ def _year_periods(year_df: pd.DataFrame) -> list[float]:
 
 # 一派→多派：距上一笔「唯一年派」不足该间隔，视为新周期首期未完成
 _SPLIT_MAX_GAP_DAYS = 240  # ~8 个月；正常年派间隔约 365 天
-# 多派→一派：今年唯一一期已达去年合计该比例 → 视为合并后的年报息（防双计）
+# 多派→一派：月份更贴近去年末期，且金额达去年合计该比例 → 合并年报息（防双计）
 _MERGE_FRAC = 0.60
+
+
+def _month_dist(a: int, b: int) -> int:
+    """日历月环形距离（1–12）。"""
+    d = abs(int(a) - int(b)) % 12
+    return min(d, 12 - d)
 
 
 def trailing_year_dividend(divs: pd.DataFrame, asof: pd.Timestamp | date) -> float:
@@ -103,7 +109,9 @@ def trailing_year_dividend(divs: pd.DataFrame, asof: pd.Timestamp | date) -> flo
     切换特例：
     - 一派→多派：N=1 且今年仅 1 期，但距去年唯一除权日 < ~8 个月
       → 新周期未完成，仍用去年那一期（如招行 2026 上半年）
-    - 多派→一派：今年仅 1 期且金额 ≥ 去年合计 60% → 只用今年，避免拼上去年剩余期
+    - 多派→一派：今年仅 1 期、月份更贴近去年末期（而非首期），且金额 ≥ 去年合计 60%
+      → 只用今年，避免拼上去年剩余期；中期大涨仍贴近首期月则继续拼接
+      （如新华 8 月中期，不因金额大误判为一年一派）
     """
     asof = pd.Timestamp(asof)
     if divs.empty:
@@ -146,9 +154,17 @@ def trailing_year_dividend(divs: pd.DataFrame, asof: pd.Timestamp | date) -> flo
     if n_curr > n_last:
         return curr_sum
 
-    # 多派→一派：合并年报息，勿再拼去年剩余期
-    if n_last >= 2 and n_curr == 1 and curr_ps[0] >= last_sum * _MERGE_FRAC:
-        return curr_sum
+    # 多派→一派：月份更像去年末期 + 金额接近全年 → 合并年报息，勿拼去年剩余期
+    # 月份更像去年首期（中期）→ 即使金额大也按标准拼接（防新华类误伤）
+    if n_last >= 2 and n_curr == 1:
+        curr_m = int(pd.Timestamp(curr_tbl["ex_date"].iloc[0]).month)
+        first_m = int(pd.Timestamp(last_tbl["ex_date"].iloc[0]).month)
+        last_m = int(pd.Timestamp(last_tbl["ex_date"].iloc[-1]).month)
+        if (
+            _month_dist(curr_m, last_m) < _month_dist(curr_m, first_m)
+            and curr_ps[0] >= last_sum * _MERGE_FRAC
+        ):
+            return curr_sum
 
     # 标准完成派息年：按去年 N 期模板拼接
     # n_curr < N  → 今年已派 + 去年未到的期（如今年中期 + 去年末期）
