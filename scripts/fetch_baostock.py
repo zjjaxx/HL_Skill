@@ -4,6 +4,8 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import urllib.parse
+import urllib.request
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -56,13 +58,23 @@ def release_login() -> None:
 
 
 @contextmanager
-def baostock_session():
-    """整批任务包一层，避免每票 login/logout。"""
-    ensure_login()
+def baostock_session(*, required: bool = False):
+    """
+    整批任务包一层，避免每票 login/logout。
+    required=False（默认）：登录失败不阻断，后续可走东财兜底。
+    """
+    ok = False
     try:
-        yield
+        ensure_login()
+        ok = True
+    except RuntimeError:
+        if required:
+            raise
+    try:
+        yield ok
     finally:
-        release_login()
+        if ok:
+            release_login()
 
 
 def to_bs_code(symbol: str) -> str:
@@ -263,13 +275,124 @@ def _try_load_cached_pair(
     return {"qfq": qfq, "raw": raw, "dividend": div, "code": code}
 
 
+def _em_secid(symbol: str) -> str:
+    code = to_bs_code(symbol)
+    market, num = code.split(".")
+    return f"{1 if market == 'sh' else 0}.{num}"
+
+
+def _http_json(url: str, timeout: int = 60) -> dict:
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def fetch_kline_eastmoney(symbol: str, start: str, end: str, *, qfq: bool) -> pd.DataFrame:
+    """东财日 K：qfq=True 前复权，False 不复权。"""
+    secid = _em_secid(symbol)
+    beg = pd.Timestamp(start).strftime("%Y%m%d")
+    end_s = pd.Timestamp(end).strftime("%Y%m%d")
+    fqt = 1 if qfq else 0
+    url = (
+        "https://push2his.eastmoney.com/api/qt/stock/kline/get"
+        f"?secid={secid}&fields1=f1,f2,f3,f4,f5,f6"
+        "&fields2=f51,f52,f53,f54,f55,f56,f57,f58"
+        f"&klt=101&fqt={fqt}&beg={beg}&end={end_s}"
+    )
+    body = _http_json(url)
+    klines = ((body.get("data") or {}).get("klines")) or []
+    rows = []
+    code = to_bs_code(symbol)
+    for line in klines:
+        parts = str(line).split(",")
+        if len(parts) < 7:
+            continue
+        rows.append(
+            {
+                "date": parts[0],
+                "code": code,
+                "open": float(parts[1]),
+                "close": float(parts[2]),
+                "high": float(parts[3]),
+                "low": float(parts[4]),
+                "volume": float(parts[5]),
+                "amount": float(parts[6]),
+                "turn": float(parts[7]) if len(parts) > 7 and parts[7] not in ("", "-") else None,
+                "tradestatus": "1",
+                "pctChg": None,
+            }
+        )
+    if not rows:
+        return pd.DataFrame(columns=FIELDS_DAY.split(","))
+    df = pd.DataFrame(rows)
+    df["date"] = pd.to_datetime(df["date"])
+    return df.sort_values("date").reset_index(drop=True)
+
+
+def fetch_dividend_eastmoney(symbol: str) -> pd.DataFrame:
+    """东财分红 → BaoStock 兼容列（每股税前派息）。"""
+    num = to_bs_code(symbol).split(".")[1]
+    filt = urllib.parse.quote(f'(SECURITY_CODE="{num}")')
+    url = (
+        "https://datacenter-web.eastmoney.com/api/data/v1/get"
+        "?sortColumns=NOTICE_DATE&sortTypes=-1&pageSize=100&pageNumber=1"
+        "&reportName=RPT_SHAREBONUS_DET&columns=ALL&source=WEB&client=WEB"
+        f"&filter={filt}"
+    )
+    try:
+        body = _http_json(url)
+    except Exception:
+        return pd.DataFrame(columns=_EMPTY_DIV_COLS)
+    data = ((body.get("result") or {}).get("data")) or []
+    rows = []
+    for r in data:
+        pretax = r.get("PRETAX_BONUS_RMB")
+        ex = r.get("EX_DIVIDEND_DATE")
+        prog = str(r.get("ASSIGN_PROGRESS") or "")
+        if pretax is None or not ex or "实施" not in prog:
+            continue
+        try:
+            cash_ps = float(pretax) / 10.0
+        except (TypeError, ValueError):
+            continue
+        if cash_ps <= 0:
+            continue
+        rows.append(
+            {
+                "code": to_bs_code(symbol),
+                "dividOperateDate": str(ex)[:10],
+                "dividPayDate": str(r.get("PAY_CASH_DATE") or ex)[:10],
+                "dividCashPsBeforeTax": cash_ps,
+                "dividCashPsAfterTax": None,
+                "dividStocksPs": None,
+                "dividCashStock": r.get("IMPL_PLAN_PROFILE"),
+            }
+        )
+    if not rows:
+        return pd.DataFrame(columns=_EMPTY_DIV_COLS)
+    return pd.DataFrame(rows)
+
+
+def fetch_pair_eastmoney(symbol: str, start: str, end: str) -> dict[str, pd.DataFrame]:
+    code = to_bs_code(symbol)
+    qfq = fetch_kline_eastmoney(symbol, start, end, qfq=True)
+    raw = fetch_kline_eastmoney(symbol, start, end, qfq=False)
+    div = fetch_dividend_eastmoney(symbol)
+    if qfq.empty or raw.empty:
+        raise RuntimeError(
+            f"eastmoney empty kline for {code} {start}..{end} "
+            f"(qfq={len(qfq)}, raw={len(raw)})"
+        )
+    return {"qfq": qfq, "raw": raw, "dividend": div, "code": code}
+
+
 def fetch_pair(
     symbol: str,
     start: str,
     end: str,
     cache: bool = True,
 ) -> dict[str, pd.DataFrame]:
-    """Fetch raw + qfq bars and dividends; optionally cache as csv."""
+    """Fetch raw + qfq bars and dividends; BaoStock 优先，失败则东财兜底。"""
     code = to_bs_code(symbol)
     stem = code.replace(".", "_")
     out_dir = CACHE_DIR / stem
@@ -284,23 +407,35 @@ def fetch_pair(
         if hit is not None:
             return hit
 
-    ensure_login()
+    # 1) BaoStock
     try:
-        qfq = fetch_kline(symbol, start, end, adjustflag="2")
-        raw = fetch_kline(symbol, start, end, adjustflag="3")
-        div = fetch_dividend(symbol)
-        if qfq.empty or raw.empty:
-            raise RuntimeError(
-                f"baostock empty kline for {code} {start}..{end} "
-                f"(qfq={len(qfq)}, raw={len(raw)})"
-            )
-        if cache:
-            _write_csv(qfq, qfq_path)
-            _write_csv(raw, raw_path)
-            _write_csv(div, div_path)
-        return {"qfq": qfq, "raw": raw, "dividend": div, "code": code}
-    finally:
-        release_login()
+        ensure_login()
+        try:
+            qfq = fetch_kline(symbol, start, end, adjustflag="2")
+            raw = fetch_kline(symbol, start, end, adjustflag="3")
+            div = fetch_dividend(symbol)
+            if qfq.empty or raw.empty:
+                raise RuntimeError(
+                    f"baostock empty kline for {code} {start}..{end} "
+                    f"(qfq={len(qfq)}, raw={len(raw)})"
+                )
+            if cache:
+                _write_csv(qfq, qfq_path)
+                _write_csv(raw, raw_path)
+                _write_csv(div, div_path)
+            return {"qfq": qfq, "raw": raw, "dividend": div, "code": code}
+        finally:
+            release_login()
+    except Exception:
+        pass
+
+    # 2) 东财兜底
+    data = fetch_pair_eastmoney(symbol, start, end)
+    if cache:
+        _write_csv(data["qfq"], qfq_path)
+        _write_csv(data["raw"], raw_path)
+        _write_csv(data["dividend"], div_path)
+    return data
 
 
 def main() -> None:
