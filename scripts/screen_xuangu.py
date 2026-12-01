@@ -1,6 +1,6 @@
 """
 东方财富条件选股粗筛：
-  总市值>门槛 + 最新股息率(TTM)≥2×30Y + 红利行业白名单。
+  总市值>门槛 + 完整一年期次拼接股息率≥2×30Y + 红利行业白名单。
 
 行业口径（配置 XUANGU_INDUSTRY_WHITELIST）：
   主仓 银行/保险/电力；次仓 证券/电信/铁路公路/燃气；卫星 油气开采。
@@ -8,10 +8,12 @@
 
 流程：
 1) opencli browser 打开 https://xuangu.eastmoney.com/（session=hongli-em）
-2) 按白名单行业分别调东财 search-code，合并去重
-3) 落盘 data/cache/xuangu_universe.json
+2) 按白名单行业分别调东财 search-code（市值+放宽的股息字段，避免半年度分红股被东财「最新股息率」误杀）
+3) 对候选用分红明细按完整一年期次拼接/现价重算，再按 2×30Y 过滤
+4) 落盘 data/cache/xuangu_universe.json
 
-注意：此处股息率是东财「最新股息率(TTM)」，不是策略完整一年股息。
+注意：东财条件选股里的「最新股息率」对一年多派标的常只计最近一期（如招行 2.37%），
+不能直接当 TTM；粗筛以与策略相同的「完整一年期次拼接」重算股息率为准。
 """
 from __future__ import annotations
 
@@ -19,8 +21,12 @@ import argparse
 import json
 import subprocess
 import sys
+import urllib.parse
 import urllib.request
+from datetime import datetime
 from pathlib import Path
+
+import pandas as pd
 
 from config import (
     CACHE_DIR,
@@ -32,9 +38,22 @@ from config import (
     TREASURY_YIELD_MULTIPLIER,
     XUANGU_INDUSTRY_WHITELIST,
 )
+from dividend_yield import normalize_dividends, trailing_year_dividend
 
 OUT_PATH = CACHE_DIR / "xuangu_universe.json"
-SEARCH_URL = "https://np-tjxg-b.eastmoney.com/api/smart-tag/stock/v3/pw/search-code"
+SEARCH_URLS = (
+    "https://np-tjxg-g.eastmoney.com/api/smart-tag/stock/v3/pw/search-code",
+    "https://np-tjxg-b.eastmoney.com/api/smart-tag/stock/v3/pw/search-code",
+)
+BONUS_URL = (
+    "https://datacenter-web.eastmoney.com/api/data/v1/get"
+    "?sortColumns=NOTICE_DATE&sortTypes=-1&pageSize=50&pageNumber=1"
+    "&reportName=RPT_SHAREBONUS_DET&columns=ALL&source=WEB&client=WEB"
+)
+
+# 东财「最新股息率」字段对一年多派常只计最近一期；API 预筛放宽以免漏招行等
+EM_YIELD_PREFILTER_RATIO = 0.4
+EM_YIELD_PREFILTER_FLOOR = 0.5
 
 
 def _run(cmd: list[str], timeout: int = 120) -> subprocess.CompletedProcess:
@@ -92,13 +111,13 @@ def _blocked_industry(industry: str) -> bool:
 
 def _parse_row(r: dict, key: str, sector_tag: str | None) -> dict | None:
     code = str(r.get("SECURITY_CODE") or "")
-    name = str(r.get("SECURITY_SHORT_NAME") or "")
+    name = str(r.get("SECURITY_SHORT_NAME") or r.get("SECURITY_NAME_ABBR") or "")
     if not code or "ST" in name.upper():
         return None
     industry = _industry_text(r)
     if _blocked_industry(industry):
         return None
-    _, dy_raw = _pick_field(r, "DIVIDEND_NEWRATIO", "DIVIDEND")
+    _, dy_raw = _pick_field(r, "DIVIDEND_NEWRATIO")
     _, cap_raw = _pick_field(r, "TOAL_MARKET_VALUE", "TOTAL_MARKET_VALUE")
     try:
         dy = float(dy_raw) if dy_raw is not None else None
@@ -110,14 +129,16 @@ def _parse_row(r: dict, key: str, sector_tag: str | None) -> dict | None:
         price_f = float(price) if price is not None else None
     except (TypeError, ValueError):
         price_f = None
-    if dy is None or cap_yi is None:
+    if cap_yi is None or price_f is None or price_f <= 0:
         return None
     return {
         "code": code,
         "name": name,
         "em_price": price_f,
         "market_cap_yi": round(cap_yi, 2),
-        "em_div_yield_pct": round(dy, 4),
+        # 东财条件选股原始字段（可能只含最近一期），仅作参考
+        "em_field_yield_pct": round(dy, 4) if dy is not None else None,
+        "em_div_yield_pct": round(dy, 4) if dy is not None else None,
         "industry": industry or None,
         "sector_tag": sector_tag,
         "source": "xuangu-search-code",
@@ -125,10 +146,20 @@ def _parse_row(r: dict, key: str, sector_tag: str | None) -> dict | None:
     }
 
 
+def _http_json(url: str, *, data: bytes | None = None, timeout: int = 60) -> dict:
+    headers = {"User-Agent": "Mozilla/5.0"}
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=headers, method="POST" if data else "GET")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
 def _search_pages(key: str, page_size: int = 100) -> list[dict]:
     rows: list[dict] = []
     page = 1
     total = None
+    last_err: Exception | None = None
     while True:
         payload = {
             "keyWord": key,
@@ -136,17 +167,17 @@ def _search_pages(key: str, page_size: int = 100) -> list[dict]:
             "pageNo": page,
             "fingerprint": "web",
         }
-        req = urllib.request.Request(
-            SEARCH_URL,
-            data=json.dumps(payload).encode("utf-8"),
-            headers={
-                "User-Agent": "Mozilla/5.0",
-                "Content-Type": "application/json",
-            },
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=60) as resp:
-            body = json.loads(resp.read().decode("utf-8"))
+        body = None
+        for url in SEARCH_URLS:
+            try:
+                body = _http_json(url, data=json.dumps(payload).encode("utf-8"))
+                last_err = None
+                break
+            except Exception as e:
+                last_err = e
+                continue
+        if body is None:
+            raise RuntimeError(f"xuangu search-code failed: {last_err}")
         code = str(body.get("code") or "")
         msg = str(body.get("msg") or "")
         # 某行业当前无命中时东财返回非 100，视为空结果而非失败
@@ -169,6 +200,65 @@ def _search_pages(key: str, page_size: int = 100) -> list[dict]:
     return rows
 
 
+def _fetch_cash_divs_per_share(code: str) -> list[tuple[datetime, float]]:
+    """已实施现金派息：(除权日, 每股派息元)。PRETAX_BONUS_RMB 为每 10 股派息。"""
+    filt = urllib.parse.quote(f'(SECURITY_CODE="{code}")')
+    url = f"{BONUS_URL}&filter={filt}"
+    try:
+        body = _http_json(url, timeout=45)
+    except Exception:
+        return []
+    data = ((body.get("result") or {}).get("data")) or []
+    out: list[tuple[datetime, float]] = []
+    for r in data:
+        pretax = r.get("PRETAX_BONUS_RMB")
+        ex = r.get("EX_DIVIDEND_DATE")
+        prog = str(r.get("ASSIGN_PROGRESS") or "")
+        if pretax is None or not ex or "实施" not in prog:
+            continue
+        try:
+            ps = float(pretax) / 10.0
+            dt = datetime.strptime(str(ex)[:10], "%Y-%m-%d")
+        except (TypeError, ValueError):
+            continue
+        if ps > 0:
+            out.append((dt, ps))
+    return out
+
+
+def em_ttm_div_yield_pct(
+    code: str,
+    price: float,
+    *,
+    asof: datetime | None = None,
+    cache: dict[str, list[tuple[datetime, float]]] | None = None,
+) -> float | None:
+    """完整一年期次拼接每股股息 / 现价 × 100（与策略 trailing_year_dividend 同口径）。"""
+    if price is None or price <= 0:
+        return None
+    asof = asof or datetime.now()
+    if cache is not None and code in cache:
+        divs = cache[code]
+    else:
+        divs = _fetch_cash_divs_per_share(code)
+        if cache is not None:
+            cache[code] = divs
+    if not divs:
+        return None
+    raw = pd.DataFrame(
+        {"ex_date": [dt for dt, _ in divs], "cash_ps": [ps for _, ps in divs]}
+    )
+    dps = trailing_year_dividend(normalize_dividends(raw), asof)
+    if dps <= 0:
+        return None
+    return round(dps / float(price) * 100.0, 4)
+
+
+def _api_yield_floor(min_yield_pct: float) -> float:
+    """API 预筛门槛：低于真实门槛，避免半年度分红被东财字段误杀。"""
+    return max(EM_YIELD_PREFILTER_FLOOR, float(min_yield_pct) * EM_YIELD_PREFILTER_RATIO)
+
+
 def fetch_xuangu_cap_yield(
     min_cap_yi: float,
     min_yield_pct: float,
@@ -178,19 +268,18 @@ def fetch_xuangu_cap_yield(
     industries: tuple[str, ...] | list[str] | None = None,
 ) -> list[dict]:
     """
-    条件选股：
-      总市值>N亿;最新股息率大于等于X%小于等于100%[;所属东财行业是Y]
-    sector_filter 默认跟 SECTOR_FILTER_ENABLED；开启则按行业白名单多次查询合并。
+    条件选股粗筛：
+      1) API：总市值>N + 东财股息字段≥放宽门槛 + 行业白名单
+      2) 本地：完整一年期次拼接/现价 ≥ 真实 min_yield_pct
     """
     use_sector = SECTOR_FILTER_ENABLED if sector_filter is None else bool(sector_filter)
     industry_list = list(industries or XUANGU_INDUSTRY_WHITELIST)
+    api_floor = _api_yield_floor(min_yield_pct)
 
-    base = f"总市值>{min_cap_yi:g}亿;最新股息率大于等于{min_yield_pct:g}%小于等于100%"
+    base = f"总市值>{min_cap_yi:g}亿;最新股息率大于等于{api_floor:g}%小于等于100%"
     queries: list[tuple[str, str | None]]
     if use_sector:
-        queries = [
-            (f"{base};所属东财行业是{ind}", ind) for ind in industry_list
-        ]
+        queries = [(f"{base};所属东财行业是{ind}", ind) for ind in industry_list]
     else:
         queries = [(base, None)]
 
@@ -200,18 +289,35 @@ def fetch_xuangu_cap_yield(
             parsed = _parse_row(raw, key, tag)
             if parsed is None:
                 continue
-            if parsed["market_cap_yi"] < min_cap_yi or parsed["em_div_yield_pct"] < min_yield_pct:
+            if parsed["market_cap_yi"] < min_cap_yi:
                 continue
             rows.append(parsed)
 
     seen: set[str] = set()
-    out: list[dict] = []
+    candidates: list[dict] = []
     for r in rows:
         if r["code"] in seen:
-            # 保留已有；若新的 industry 更完整可补
             continue
         seen.add(r["code"])
+        candidates.append(r)
+
+    div_cache: dict[str, list[tuple[datetime, float]]] = {}
+    asof = datetime.now()
+    out: list[dict] = []
+    for r in candidates:
+        ttm = em_ttm_div_yield_pct(
+            r["code"], float(r["em_price"]), asof=asof, cache=div_cache
+        )
+        if ttm is None:
+            # 分红接口失败时退回东财字段（宁可少选，不放行无依据）
+            ttm = r.get("em_field_yield_pct")
+        if ttm is None or ttm < min_yield_pct:
+            continue
+        r = dict(r)
+        r["em_div_yield_pct"] = round(float(ttm), 4)
+        r["em_yield_source"] = "ttm_bonus" if r["code"] in div_cache else "em_field_fallback"
         out.append(r)
+
     out.sort(
         key=lambda x: (
             -(x.get("em_div_yield_pct") or 0),
@@ -249,6 +355,7 @@ def screen_xuangu(
     payload = {
         "min_cap_yi": min_cap_yi,
         "min_em_div_yield_pct": float(min_yield_pct),
+        "em_api_yield_floor_pct": _api_yield_floor(float(min_yield_pct)),
         "bond_30y_pct": bond_30y_pct,
         "sector_filter": use_sector,
         "industries": list(XUANGU_INDUSTRY_WHITELIST) if use_sector else None,
@@ -260,9 +367,10 @@ def screen_xuangu(
         "n": len(universe),
         "rows": universe,
         "note": (
-            "粗筛=东财条件选股：总市值>门槛 且 最新股息率(TTM)≥2×30Y"
+            "粗筛=东财条件选股市值+行业预筛，再用完整一年期次拼接/现价重算股息率≥2×30Y"
+            "（与策略同口径；纠正东财「最新股息率」对一年多派只计最近一期的问题）。"
             + (
-                " 且行业白名单(银行/保险/证券/电力/电信/铁路公路/燃气/油气)；"
+                " 行业白名单(银行/保险/证券/电力/电信/铁路公路/燃气/油气)；"
                 "剔除航运/白酒/水泥/传媒。"
                 if use_sector
                 else "；未启用行业过滤。"
@@ -270,6 +378,7 @@ def screen_xuangu(
             + "不做策略完整一年股息过滤。"
         ),
     }
+    OUT_PATH.parent.mkdir(parents=True, exist_ok=True)
     OUT_PATH.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     if close_browser:
         try:
@@ -281,11 +390,11 @@ def screen_xuangu(
 
 def main() -> None:
     p = argparse.ArgumentParser(
-        description="Xuangu: cap + EM股息 + 红利行业白名单"
+        description="Xuangu: cap + 完整一年期次拼接股息 + 红利行业白名单"
     )
     p.add_argument("--min-cap-yi", type=float, default=MARKET_CAP_MIN_YI)
     p.add_argument("--bond-yield", type=float, required=True, help="China 30Y %%")
-    p.add_argument("--min-yield", type=float, default=None, help="override EM yield floor %%")
+    p.add_argument("--min-yield", type=float, default=None, help="override yield floor %%")
     p.add_argument("--no-browser", action="store_true")
     p.add_argument("--close-browser", action="store_true")
     p.add_argument(
@@ -311,16 +420,20 @@ def main() -> None:
             {
                 "n": result["n"],
                 "min_em_div_yield_pct": result["min_em_div_yield_pct"],
+                "em_api_yield_floor_pct": result.get("em_api_yield_floor_pct"),
                 "sector_filter": result.get("sector_filter"),
                 "by_sector_tag": by_tag,
                 "path": str(OUT_PATH),
                 "browser_ok": (result.get("browser") or {}).get("ok"),
+                "note": result.get("note"),
                 "rows": [
                     {
                         "code": r["code"],
                         "name": r["name"],
                         "cap": r["market_cap_yi"],
                         "em_dy": r["em_div_yield_pct"],
+                        "em_field_dy": r.get("em_field_yield_pct"),
+                        "yield_src": r.get("em_yield_source"),
                         "tag": r.get("sector_tag"),
                         "industry": r.get("industry"),
                     }
