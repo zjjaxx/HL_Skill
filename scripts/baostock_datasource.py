@@ -27,6 +27,7 @@ SIGNAL_COLS = [
     "yield_pctile_ok",
     "close_raw",
     "bb_mid",
+    "w_bb_mid",
     "m_bb_mid",
 ]
 
