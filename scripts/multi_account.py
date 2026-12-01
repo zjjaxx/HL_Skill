@@ -36,6 +36,8 @@ class Account:
     shares: float = 0.0
     cost: float = 0.0  # 本轮买入金额
     entry_date: pd.Timestamp | None = None
+    entry_price: float = 0.0
+    entry_shares: float = 0.0
     week_trimmed: bool = False
     month_trimmed: bool = False
     ladder_base_shares: float | None = None
@@ -43,6 +45,7 @@ class Account:
     realized: float = 0.0  # 已实现卖出回笼 + 股息
     equity_path: list[tuple[pd.Timestamp, float]] = field(default_factory=list)
     trades: list[dict] = field(default_factory=list)
+    sell_legs: list[dict] = field(default_factory=list)
 
     @property
     def busy(self) -> bool:
@@ -147,12 +150,15 @@ class MultiAccountEngine:
         a.shares = float(shares)
         a.cost = amount
         a.entry_date = dt
+        a.entry_price = px
+        a.entry_shares = float(shares)
         a.week_trimmed = False
         a.month_trimmed = False
         a.ladder_base_shares = None
         a.ladder_done = set()
         a.realized = 0.0
         a.equity_path = []
+        a.sell_legs = []
         a.trades.append(
             {
                 "date": str(dt.date()),
@@ -177,6 +183,19 @@ class MultiAccountEngine:
         a.cash += amount
         a.shares -= shares
         a.realized += amount
+        gain_pct = (px / a.entry_price - 1.0) if a.entry_price > 0 else None
+        remain_pct = (a.shares / a.entry_shares) if a.entry_shares > 0 else 0.0
+        leg = {
+            "date": str(dt.date()),
+            "reason": reason,
+            "shares": shares,
+            "price": px,
+            "amount": amount,
+            "gain_pct": gain_pct,
+            "remain_shares": a.shares,
+            "remain_pct": remain_pct,
+        }
+        a.sell_legs.append(leg)
         a.trades.append(
             {
                 "date": str(dt.date()),
@@ -186,19 +205,34 @@ class MultiAccountEngine:
                 "shares": shares,
                 "price": px,
                 "amount": amount,
+                "gain_pct": gain_pct,
+                "remain_shares": a.shares,
+                "remain_pct": remain_pct,
             }
         )
         if a.shares <= 0:
             a.shares = 0.0
             self._close_round(a, dt)
 
-    def _close_round(self, a: Account, dt: pd.Timestamp) -> None:
-        path = a.equity_path + [(dt, a.realized)]
-        m = round_metrics(cost=a.cost, path=path, entry_date=a.entry_date, exit_date=dt)
-        m.update({"account": a.aid, "trades": list(a.trades)})
-        self.rounds.append(m)
+    def _round_payload(self, a: Account, *, status: str, exit_date: pd.Timestamp | None, path) -> dict:
+        m = round_metrics(cost=a.cost, path=path, entry_date=a.entry_date, exit_date=exit_date)
+        m.update(
+            {
+                "account": a.aid,
+                "trades": list(a.trades),
+                "sell_legs": list(a.sell_legs),
+                "status": status,
+                "entry_price": a.entry_price,
+                "entry_shares": a.entry_shares,
+            }
+        )
+        return m
+
+    def _reset_round_state(self, a: Account) -> None:
         a.cost = 0.0
         a.entry_date = None
+        a.entry_price = 0.0
+        a.entry_shares = 0.0
         a.week_trimmed = False
         a.month_trimmed = False
         a.ladder_base_shares = None
@@ -206,6 +240,32 @@ class MultiAccountEngine:
         a.realized = 0.0
         a.equity_path = []
         a.trades = []
+        a.sell_legs = []
+
+    def _close_round(self, a: Account, dt: pd.Timestamp) -> None:
+        path = a.equity_path + [(dt, a.realized)]
+        self.rounds.append(self._round_payload(a, status="closed", exit_date=dt, path=path))
+        self._reset_round_state(a)
+
+    def _mark_open_round(self, a: Account, dt: pd.Timestamp, px: float) -> None:
+        """期末仍持仓：按市值记账，不强制卖出。"""
+        mtm_eq = a.realized + a.shares * px
+        path = list(a.equity_path)
+        if path and path[-1][0] == dt:
+            path[-1] = (dt, mtm_eq)
+        else:
+            path.append((dt, mtm_eq))
+        m = self._round_payload(a, status="open", exit_date=None, path=path)
+        remain_pct = (a.shares / a.entry_shares) if a.entry_shares > 0 else 0.0
+        m.update(
+            {
+                "remain_shares": a.shares,
+                "remain_pct": remain_pct,
+                "mark_price": px,
+                "mark_gain_pct": (px / a.entry_price - 1.0) if a.entry_price > 0 else None,
+            }
+        )
+        self.rounds.append(m)
 
     def _trim_logic(self, a: Account, row: pd.Series, dt: pd.Timestamp, px: float) -> None:
         if not a.busy:
@@ -264,16 +324,23 @@ class MultiAccountEngine:
 
             self._mark_equity(dt)
 
+        # 期末仍持仓：市值记账，不强制卖出（策略持有至触发减仓/清仓）
+        last_px = 0.0
         if len(self.df.index) > 0:
             last = self.df.index[-1]
-            px = float(self.raw_close.loc[last])
-            for a in self.accounts:
-                if a.busy:
-                    self._sell(a, last, px, a.shares, "force_eod")
+            last_px = float(self.raw_close.loc[last])
+            if not (np.isnan(last_px) or last_px <= 0):
+                for a in self.accounts:
+                    if a.busy:
+                        self._mark_open_round(a, last, last_px)
 
-        end_equity = sum(a.cash for a in self.accounts)
+        if last_px > 0:
+            end_equity = sum(a.cash + a.shares * last_px for a in self.accounts)
+        else:
+            end_equity = sum(a.cash for a in self.accounts)
         denom = self.n * ACCOUNT_CASH if self.n > 0 else ACCOUNT_CASH
         pool_ret = (end_equity / denom - 1) if self.n > 0 else 0.0
+        n_open = sum(1 for r in self.rounds if r.get("status") == "open")
         return {
             "n_accounts": self.n,
             "on_demand": self.on_demand,
@@ -284,6 +351,7 @@ class MultiAccountEngine:
             "miss_busy": self.miss_busy,
             "miss_month": self.miss_month,
             "n_rounds": len(self.rounds),
+            "n_open": n_open,
             "rounds": self.rounds,
             "accounts_cash": [a.cash for a in self.accounts],
         }
