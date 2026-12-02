@@ -23,7 +23,7 @@
 ```
 
 放宽门槛 ≈ max(0.5%, 0.4×2×30Y)，仅防 API 结果过大；**最终是否入选看重算 TTM**。  
-对白名单行业分别查询后合并；再剔除航运/白酒/水泥/传媒。  
+对白名单行业分别查询后合并；再剔除证券/券商/航运/白酒/水泥/传媒。  
 `--no-sector-filter` 时退回仅市值+股息。
 
 字段：`SECURITY_CODE` / `SECURITY_SHORT_NAME` / `DIVIDEND_NEWRATIO*`（仅参考）/ `TOAL_MARKET_VALUE` / `NEWEST_PRICE` / `INDUSTRY_ALL`。  
