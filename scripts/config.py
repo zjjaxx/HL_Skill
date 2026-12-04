@@ -15,12 +15,6 @@ CACHE_DIR.mkdir(parents=True, exist_ok=True)
 # --- Indicator params ---
 BB_PERIOD = 20
 BB_STD = 2.0
-RSI_PERIOD = 14
-MFI_PERIOD = 10
-VOL_MA_PERIOD = 20
-VOL_EXPAND = 1.5
-VOL_PANIC = 2.0
-VOL_SHRINK = 0.8
 
 # --- Fundamental hard gates ---
 MARKET_CAP_MIN_YI = 500.0  # 亿元
