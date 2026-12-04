@@ -1,4 +1,4 @@
-"""完整一年每股股息拼接 + 当前股息率 + 历史分位."""
+"""完整一年每股股息（按报告期）+ 当前股息率 + 历史分位."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -17,10 +17,30 @@ class DividendEvent:
     cash_ps: float  # 元/股（税前现金派息）
 
 
+def report_kind_from_date(report_date: pd.Timestamp | date | None) -> str | None:
+    """东财 REPORT_DATE → 年报/中报/一季报/三季报/其他."""
+    if report_date is None or (isinstance(report_date, float) and np.isnan(report_date)):
+        return None
+    ts = pd.Timestamp(report_date)
+    if pd.isna(ts):
+        return None
+    md = (int(ts.month), int(ts.day))
+    if md == (12, 31):
+        return "annual"
+    if md == (6, 30):
+        return "interim"
+    if md == (9, 30):
+        return "q3"
+    if md == (3, 31):
+        return "q1"
+    return "other"
+
+
 def normalize_dividends(raw: pd.DataFrame) -> pd.DataFrame:
     """
-    Normalize BaoStock dividend table to columns: ex_date, cash_ps, year, month.
-    Expects columns containing operate/ex-date and cash per share.
+    Normalize dividend table to: ex_date, cash_ps, year, month[, report_date, report_kind, report_year].
+
+    Expects operate/ex-date + cash per share; optional REPORT_DATE / report_date / dividReportDate.
     """
     df = raw.copy()
     # BaoStock: dividOperateDate, dividCashPsBeforeTax
@@ -52,66 +72,99 @@ def normalize_dividends(raw: pd.DataFrame) -> pd.DataFrame:
     if date_col is None or cash_col is None:
         raise ValueError(f"cannot find dividend columns in {list(df.columns)}")
 
+    report_col = next(
+        (
+            c
+            for c in (
+                "report_date",
+                "REPORT_DATE",
+                "dividReportDate",
+            )
+            if c in df.columns
+        ),
+        None,
+    )
+
     out = pd.DataFrame(
         {
             "ex_date": pd.to_datetime(df[date_col], errors="coerce"),
             "cash_ps": pd.to_numeric(df[cash_col], errors="coerce"),
         }
     )
+    if report_col is not None:
+        out["report_date"] = pd.to_datetime(df[report_col], errors="coerce")
+    else:
+        out["report_date"] = pd.NaT
+
     out = out.dropna(subset=["ex_date"])
-    out["cash_ps"] = pd.to_numeric(out["cash_ps"], errors="coerce").fillna(0.0)
     out = out[out["cash_ps"] > 0].sort_values("ex_date").reset_index(drop=True)
-    # BaoStock 偶发同日重复行（同金额）→ 按除权日去重，避免翻倍
-    out = out.drop_duplicates(subset=["ex_date"], keep="first").reset_index(drop=True)
+    # 同日重复行（同金额）→ 按除权日去重；若报告期不同则先按 (ex_date, report_date) 聚合
+    if out["report_date"].notna().any():
+        out = (
+            out.groupby(["ex_date", "report_date"], as_index=False, dropna=False)["cash_ps"]
+            .sum()
+            .sort_values("ex_date")
+            .reset_index(drop=True)
+        )
+    else:
+        out = out.drop_duplicates(subset=["ex_date"], keep="first").reset_index(drop=True)
+
     out["year"] = out["ex_date"].dt.year
     out["month"] = out["ex_date"].dt.month
+    out["report_kind"] = out["report_date"].map(report_kind_from_date)
+    out["report_year"] = out["report_date"].dt.year
     return out
 
 
-def _year_period_table(year_df: pd.DataFrame) -> pd.DataFrame:
-    """同一自然年内按除权日聚合：ex_date, cash_ps。"""
-    if year_df.empty:
-        return pd.DataFrame(columns=["ex_date", "cash_ps"])
-    return (
-        year_df.sort_values("ex_date")
-        .groupby("ex_date", as_index=False)["cash_ps"]
-        .sum()
-    )
+def _trailing_by_report_year(d: pd.DataFrame) -> float:
+    """
+    按报告期类型模板拼接（须有 REPORT_DATE；否则抛错中断）：
 
+    1) 最近已除权年报（12-31）所属会计年 = Y*
+    2) 模板 = Y* 年内出现过的报告类型（annual/interim/q1/q3/…）
+    3) 每种类型取 asof 前最新一笔金额后加总
 
-def _year_periods(year_df: pd.DataFrame) -> list[float]:
-    """同一自然年内按除权日排序的各期现金派息（元/股）。"""
-    return [float(x) for x in _year_period_table(year_df)["cash_ps"].tolist()]
+    例：成都银行 Y*=2025 仅年报 → 模板 {annual}，2026 中报不进模板，股息=年报。
+    例：已两派公司 Y* 含中报+年报 → 新中报落地后用「新中报 + 最近年报」拼接。
+    """
+    has_report = d["report_date"].notna()
+    if not has_report.any():
+        raise ValueError(
+            "dividend rows lack REPORT_DATE/report_date; "
+            "enrich via East Money (dividReportDate) before computing yield"
+        )
 
+    use = d.loc[has_report].copy()
+    annuals = use[use["report_kind"] == "annual"]
+    if annuals.empty:
+        y = int(use["report_year"].max())
+        return float(use.loc[use["report_year"] == y, "cash_ps"].sum())
 
-# 一派→多派：距上一笔「唯一年派」不足该间隔，视为新周期首期未完成
-_SPLIT_MAX_GAP_DAYS = 240  # ~8 个月；正常年派间隔约 365 天
-# 多派→一派：月份更贴近去年末期，且金额达去年合计该比例 → 合并年报息（防双计）
-_MERGE_FRAC = 0.60
+    latest_annual = annuals.sort_values("ex_date").iloc[-1]
+    y_star = int(latest_annual["report_year"])
+    template = {
+        k
+        for k in use.loc[use["report_year"] == y_star, "report_kind"].tolist()
+        if k
+    }
+    if not template:
+        return float(latest_annual["cash_ps"])
 
-
-def _month_dist(a: int, b: int) -> int:
-    """日历月环形距离（1–12）。"""
-    d = abs(int(a) - int(b)) % 12
-    return min(d, 12 - d)
+    total = 0.0
+    for kind in template:
+        rows = use.loc[use["report_kind"] == kind].sort_values("ex_date")
+        if rows.empty:
+            continue
+        total += float(rows.iloc[-1]["cash_ps"])
+    return float(total)
 
 
 def trailing_year_dividend(divs: pd.DataFrame, asof: pd.Timestamp | date) -> float:
     """
-    上一完成派息年每股股息（期次模板，非滚动 365 天）。
+    上一完成派息年每股股息（必须有东财 REPORT_DATE）。
 
-    模板 N = 上一自然年派息次数：
-    - 今年已派次数 < N：期次拼接——第 i 期用今年已派，否则用去年第 i 期
-      （例：去年两派、今年只到中期 → 今年中期 + 去年末期）
-    - 今年已派次数 == N：用今年 N 期合计（一轮已对齐完成）
-    - 今年已派次数 > N：节奏变密，用今年已派合计（新完成派息年）
-
-    切换特例：
-    - 一派→多派：N=1 且今年仅 1 期，但距去年唯一除权日 < ~8 个月
-      → 新周期未完成，仍用去年那一期（如招行 2026 上半年）
-    - 多派→一派：今年仅 1 期、月份更贴近去年末期（而非首期），且金额 ≥ 去年合计 60%
-      → 只用今年，避免拼上去年剩余期；中期大涨仍贴近首期月则继续拼接
-      （如新华 8 月中期，不因金额大误判为一年一派）
+    以最近已除权年报所属会计年的报告类型为模板，对各类型取最新一期后加总。
+    有派息但无有效报告期时抛 ValueError，中断调用方脚本。
     """
     asof = pd.Timestamp(asof)
     if divs.empty:
@@ -121,61 +174,14 @@ def trailing_year_dividend(divs: pd.DataFrame, asof: pd.Timestamp | date) -> flo
     if d.empty:
         return 0.0
 
-    this_year = asof.year
-    last_year = this_year - 1
-    last = d[d["year"] == last_year]
-    curr = d[d["year"] == this_year]
+    if "report_date" not in d.columns:
+        d["report_date"] = pd.NaT
+    if "report_kind" not in d.columns:
+        d["report_kind"] = d["report_date"].map(report_kind_from_date)
+    if "report_year" not in d.columns:
+        d["report_year"] = pd.to_datetime(d["report_date"], errors="coerce").dt.year
 
-    if last.empty:
-        years = sorted(d["year"].unique())
-        complete = [y for y in years if y < this_year]
-        if not complete:
-            return float(d["cash_ps"].sum())
-        y = complete[-1]
-        return float(sum(_year_periods(d.loc[d["year"] == y])))
-
-    last_tbl = _year_period_table(last)
-    curr_tbl = _year_period_table(curr)
-    last_ps = [float(x) for x in last_tbl["cash_ps"].tolist()]
-    curr_ps = [float(x) for x in curr_tbl["cash_ps"].tolist()]
-    n_last = len(last_ps)
-    n_curr = len(curr_ps)
-    last_sum = float(sum(last_ps))
-    curr_sum = float(sum(curr_ps))
-
-    # 一派→多派未完成：短间隔的「第 2 次」其实是新周期中期息
-    if n_last == 1 and n_curr == 1:
-        last_ex = pd.Timestamp(last_tbl["ex_date"].iloc[0])
-        curr_ex = pd.Timestamp(curr_tbl["ex_date"].iloc[0])
-        if (curr_ex - last_ex).days < _SPLIT_MAX_GAP_DAYS:
-            return last_sum
-
-    # 今年期数已超过去年模板 → 新完成派息年 = 今年合计
-    if n_curr > n_last:
-        return curr_sum
-
-    # 多派→一派：月份更像去年末期 + 金额接近全年 → 合并年报息，勿拼去年剩余期
-    # 月份更像去年首期（中期）→ 即使金额大也按标准拼接（防新华类误伤）
-    if n_last >= 2 and n_curr == 1:
-        curr_m = int(pd.Timestamp(curr_tbl["ex_date"].iloc[0]).month)
-        first_m = int(pd.Timestamp(last_tbl["ex_date"].iloc[0]).month)
-        last_m = int(pd.Timestamp(last_tbl["ex_date"].iloc[-1]).month)
-        if (
-            _month_dist(curr_m, last_m) < _month_dist(curr_m, first_m)
-            and curr_ps[0] >= last_sum * _MERGE_FRAC
-        ):
-            return curr_sum
-
-    # 标准完成派息年：按去年 N 期模板拼接
-    # n_curr < N  → 今年已派 + 去年未到的期（如今年中期 + 去年末期）
-    # n_curr == N → 今年 N 期合计
-    total = 0.0
-    for i in range(n_last):
-        if i < n_curr:
-            total += curr_ps[i]
-        else:
-            total += last_ps[i]
-    return float(total)
+    return _trailing_by_report_year(d)
 
 
 def dividend_yield_series(
