@@ -699,14 +699,8 @@ def main() -> None:
     p.add_argument("--start", default="2018-01-01")
     p.add_argument("--end", default=pd.Timestamp.today().strftime("%Y-%m-%d"))
     p.add_argument("--min-cap-yi", type=float, default=MARKET_CAP_MIN_YI)
-    p.add_argument(
-        "--bond-yield",
-        type=float,
-        default=None,
-        help="仅当你已从东财查到真实 30Y 时手工覆盖；禁止用假默认值",
-    )
     p.add_argument("--force-bond", action="store_true")
-    p.add_argument("--no-browser", action="store_true", help="国债仅用 API；选股也不开 browser")
+    p.add_argument("--no-browser", action="store_true", help="国债仅用 API，不走 opencli")
     p.add_argument("--limit", type=int, default=0, help="debug limit on xuangu universe")
     p.add_argument("--n", type=int, default=0, help="multi-account N; 0=按需建户")
     p.add_argument("--skip-backtest", action="store_true")
@@ -715,18 +709,8 @@ def main() -> None:
     SCAN_DIR.mkdir(parents=True, exist_ok=True)
 
     # 1) bond — 必须拿到真实序列；失败重试后仍失败则报错退出
-    if args.bond_yield is not None:
-        bond_meta = {
-            "mode": "override",
-            "bond_30y_pct": float(args.bond_yield),
-            "path": str(BOND_OUT) if BOND_OUT.exists() else None,
-        }
-        # 覆盖只改门槛用最新值；历史序列仍须真实抓取（供特征/分位）
-        bond_df = load_or_scrape(force=args.force_bond, use_browser=not args.no_browser)
-        bond_meta["path"] = str(BOND_OUT)
-    else:
-        bond_meta = ensure_bond(force=args.force_bond, use_browser=not args.no_browser)
-        bond_df = pd.read_csv(BOND_OUT, parse_dates=["date"])
+    bond_meta = ensure_bond(force=args.force_bond, use_browser=not args.no_browser)
+    bond_df = pd.read_csv(BOND_OUT, parse_dates=["date"])
     bond_pct = float(bond_meta["bond_30y_pct"])
     min_yield = TREASURY_YIELD_MULTIPLIER * bond_pct
     print(
@@ -737,12 +721,10 @@ def main() -> None:
         flush=True,
     )
 
-    # 2) xuangu coarse
+    # 2) xuangu coarse（纯 API，不开 browser）
     uni = screen_xuangu(
         min_cap_yi=args.min_cap_yi,
         bond_30y_pct=bond_pct,
-        open_browser=not args.no_browser,
-        close_browser=True,
     )
     universe = uni["rows"]
     if args.limit > 0:
