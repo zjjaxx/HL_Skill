@@ -7,10 +7,9 @@
   明确不碰：证券/券商、航运、白酒、水泥、传媒等（SECTOR_INDUSTRY_BLOCK_KEYWORDS）。
 
 流程：
-1) opencli browser 打开 https://xuangu.eastmoney.com/（session=hongli-em）
-2) 按白名单行业分别调东财 search-code（市值+放宽的股息字段，避免半年度分红股被东财「最新股息率」误杀）
-3) 对候选用分红明细按完整一年期次拼接/现价重算，再按 2×30Y 过滤
-4) 落盘 data/cache/xuangu_universe.json
+1) 按白名单行业分别调东财 search-code（市值+放宽的股息字段，避免半年度分红股被东财「最新股息率」误杀）
+2) 对候选用分红明细按完整一年期次拼接/现价重算，再按 2×30Y 过滤
+3) 落盘 data/cache/xuangu_universe.json
 
 注意：东财条件选股里的「最新股息率」对一年多派标的常只计最近一期（如招行 2.37%），
 不能直接当 TTM；粗筛以与策略相同的「完整一年期次拼接」重算股息率为准。
@@ -19,14 +18,13 @@ from __future__ import annotations
 
 import argparse
 import json
-import subprocess
 import sys
-import urllib.parse
-import urllib.request
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import quote
 
 import pandas as pd
+import requests
 
 from config import (
     CACHE_DIR,
@@ -34,7 +32,6 @@ from config import (
     MARKET_CAP_MIN_YI,
     SECTOR_FILTER_ENABLED,
     SECTOR_INDUSTRY_BLOCK_KEYWORDS,
-    SESSION_NAME,
     TREASURY_YIELD_MULTIPLIER,
     XUANGU_INDUSTRY_WHITELIST,
 )
@@ -54,18 +51,6 @@ BONUS_URL = (
 # 东财「最新股息率」字段对一年多派常只计最近一期；API 预筛放宽以免漏招行等
 EM_YIELD_PREFILTER_RATIO = 0.4
 EM_YIELD_PREFILTER_FLOOR = 0.5
-
-
-def _run(cmd: list[str], timeout: int = 120) -> subprocess.CompletedProcess:
-    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
-
-
-def browser_open_xuangu(session: str = SESSION_NAME) -> dict:
-    r = _run(["opencli", "browser", session, "open", EASTMONEY_XUANGU])
-    if r.returncode != 0:
-        raise RuntimeError(r.stderr or r.stdout)
-    _run(["opencli", "browser", session, "wait", "time", "3"])
-    return {"ok": True, "url": EASTMONEY_XUANGU}
 
 
 def _parse_yi(text) -> float | None:
@@ -150,9 +135,11 @@ def _http_json(url: str, *, data: bytes | None = None, timeout: int = 60) -> dic
     headers = {"User-Agent": "Mozilla/5.0"}
     if data is not None:
         headers["Content-Type"] = "application/json"
-    req = urllib.request.Request(url, data=data, headers=headers, method="POST" if data else "GET")
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+        resp = requests.post(url, data=data, headers=headers, timeout=timeout)
+    else:
+        resp = requests.get(url, headers=headers, timeout=timeout)
+    resp.raise_for_status()
+    return resp.json()
 
 
 def _search_pages(key: str, page_size: int = 100) -> list[dict]:
@@ -200,16 +187,18 @@ def _search_pages(key: str, page_size: int = 100) -> list[dict]:
     return rows
 
 
-def _fetch_cash_divs_per_share(code: str) -> list[tuple[datetime, float]]:
-    """已实施现金派息：(除权日, 每股派息元)。PRETAX_BONUS_RMB 为每 10 股派息。"""
-    filt = urllib.parse.quote(f'(SECURITY_CODE="{code}")')
+def _fetch_cash_divs_per_share(
+    code: str,
+) -> list[tuple[datetime, float, datetime | None]]:
+    """已实施现金派息：(除权日, 每股派息元, 报告期)。PRETAX_BONUS_RMB 为每 10 股派息。"""
+    filt = quote(f'(SECURITY_CODE="{code}")')
     url = f"{BONUS_URL}&filter={filt}"
     try:
         body = _http_json(url, timeout=45)
     except Exception:
         return []
     data = ((body.get("result") or {}).get("data")) or []
-    out: list[tuple[datetime, float]] = []
+    out: list[tuple[datetime, float, datetime | None]] = []
     for r in data:
         pretax = r.get("PRETAX_BONUS_RMB")
         ex = r.get("EX_DIVIDEND_DATE")
@@ -221,8 +210,15 @@ def _fetch_cash_divs_per_share(code: str) -> list[tuple[datetime, float]]:
             dt = datetime.strptime(str(ex)[:10], "%Y-%m-%d")
         except (TypeError, ValueError):
             continue
+        report_dt: datetime | None = None
+        report = r.get("REPORT_DATE")
+        if report:
+            try:
+                report_dt = datetime.strptime(str(report)[:10], "%Y-%m-%d")
+            except (TypeError, ValueError):
+                report_dt = None
         if ps > 0:
-            out.append((dt, ps))
+            out.append((dt, ps, report_dt))
     return out
 
 
@@ -231,9 +227,9 @@ def em_ttm_div_yield_pct(
     price: float,
     *,
     asof: datetime | None = None,
-    cache: dict[str, list[tuple[datetime, float]]] | None = None,
+    cache: dict[str, list[tuple[datetime, float, datetime | None]]] | None = None,
 ) -> float | None:
-    """完整一年期次拼接每股股息 / 现价 × 100（与策略 trailing_year_dividend 同口径）。"""
+    """完整一年报告期每股股息 / 现价 × 100（与策略 trailing_year_dividend 同口径）。"""
     if price is None or price <= 0:
         return None
     asof = asof or datetime.now()
@@ -246,7 +242,11 @@ def em_ttm_div_yield_pct(
     if not divs:
         return None
     raw = pd.DataFrame(
-        {"ex_date": [dt for dt, _ in divs], "cash_ps": [ps for _, ps in divs]}
+        {
+            "ex_date": [dt for dt, _, _ in divs],
+            "cash_ps": [ps for _, ps, _ in divs],
+            "report_date": [rd for _, _, rd in divs],
+        }
     )
     dps = trailing_year_dividend(normalize_dividends(raw), asof)
     if dps <= 0:
@@ -331,8 +331,6 @@ def screen_xuangu(
     min_cap_yi: float = MARKET_CAP_MIN_YI,
     min_yield_pct: float | None = None,
     bond_30y_pct: float | None = None,
-    open_browser: bool = True,
-    close_browser: bool = False,
     sector_filter: bool | None = None,
 ) -> dict:
     if min_yield_pct is None:
@@ -341,13 +339,6 @@ def screen_xuangu(
         min_yield_pct = TREASURY_YIELD_MULTIPLIER * float(bond_30y_pct)
 
     use_sector = SECTOR_FILTER_ENABLED if sector_filter is None else bool(sector_filter)
-
-    browser_meta = None
-    if open_browser:
-        try:
-            browser_meta = browser_open_xuangu()
-        except Exception as e:
-            browser_meta = {"ok": False, "error": str(e)}
 
     universe = fetch_xuangu_cap_yield(
         min_cap_yi, float(min_yield_pct), sector_filter=use_sector
@@ -363,7 +354,6 @@ def screen_xuangu(
         if use_sector
         else None,
         "xuangu_url": EASTMONEY_XUANGU,
-        "browser": browser_meta,
         "n": len(universe),
         "rows": universe,
         "note": (
@@ -380,11 +370,6 @@ def screen_xuangu(
     }
     OUT_PATH.parent.mkdir(parents=True, exist_ok=True)
     OUT_PATH.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-    if close_browser:
-        try:
-            _run(["opencli", "browser", SESSION_NAME, "close"])
-        except Exception:
-            pass
     return payload
 
 
@@ -395,8 +380,6 @@ def main() -> None:
     p.add_argument("--min-cap-yi", type=float, default=MARKET_CAP_MIN_YI)
     p.add_argument("--bond-yield", type=float, required=True, help="China 30Y %%")
     p.add_argument("--min-yield", type=float, default=None, help="override yield floor %%")
-    p.add_argument("--no-browser", action="store_true")
-    p.add_argument("--close-browser", action="store_true")
     p.add_argument(
         "--no-sector-filter",
         action="store_true",
@@ -407,8 +390,6 @@ def main() -> None:
         min_cap_yi=args.min_cap_yi,
         min_yield_pct=args.min_yield,
         bond_30y_pct=args.bond_yield,
-        open_browser=not args.no_browser,
-        close_browser=args.close_browser,
         sector_filter=False if args.no_sector_filter else None,
     )
     by_tag: dict[str, int] = {}
@@ -424,7 +405,6 @@ def main() -> None:
                 "sector_filter": result.get("sector_filter"),
                 "by_sector_tag": by_tag,
                 "path": str(OUT_PATH),
-                "browser_ok": (result.get("browser") or {}).get("ok"),
                 "note": result.get("note"),
                 "rows": [
                     {
