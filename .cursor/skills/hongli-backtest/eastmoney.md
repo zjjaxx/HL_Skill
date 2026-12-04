@@ -3,8 +3,8 @@
 ## 原则
 
 1. **今日粗筛主路径**：东财条件选股 API（`search-code`）按市值+行业预筛（股息字段用放宽门槛），再按分红明细重算近一年派息/现价过滤 ≥2×30Y。
-2. browser：先 `opencli doctor`，session 名固定 `hongli-em`；打开 xuangu 页作对齐。
-3. **不要直接用东财「最新股息率」当 TTM**：一年多派标的（如招行）该字段常只计最近一期；粗筛以 `RPT_SHAREBONUS_DET` 近 365 日已实施派息合计为准。
+2. **不要直接用东财「最新股息率」当 TTM**：一年多派标的（如招行）该字段常只计最近一期；粗筛以 `RPT_SHAREBONUS_DET` 近 365 日已实施派息合计为准。
+3. 国债抓取失败时可走 opencli browser；粗筛 `screen_xuangu` 纯 API，不打开浏览器。
 4. 适配器 `opencli eastmoney quote/rank/...` 仅补字段；分红页 DOM 仅调试/回测用。
 5. 不要跨会话复用 numeric ref；`browser` 子命令不要加 `-f json`。
 
@@ -12,7 +12,7 @@
 
 | 用途 | URL / Endpoint | 要点 |
 |------|----------------|------|
-| 条件选股 | https://xuangu.eastmoney.com/ | browser 打开；粗筛用 API |
+| 条件选股 | https://xuangu.eastmoney.com/ | 页面仅供对照；粗筛用 search-code API |
 | search-code | `POST https://np-tjxg-b.eastmoney.com/api/smart-tag/stock/v3/pw/search-code` | body 必须含 `fingerprint:"web"` |
 | 国债收益率 | API `RPTA_WEB_TREASURYYIELD` / 页 https://data.eastmoney.com/cjsj/zmgzsyl.html | 字段 `EMM00166469`=中国30Y；抓不到重试，禁止默认值 |
 
@@ -32,14 +32,13 @@ TTM：`RPT_SHAREBONUS_DET` 近一年已实施 `PRETAX_BONUS_RMB/10` 合计 ÷ �
 脚本：先 `python scripts/fetch_bond_yield.py --force` 拿真实 30Y，再  
 `python scripts/screen_xuangu.py --bond-yield <最新30Y>` → `data/cache/xuangu_universe.json`
 
-## Browser（国债 / 可选对齐）
+## Browser（仅国债 API 失败时兜底）
 
 ```bash
 opencli doctor
 opencli browser hongli-em open https://data.eastmoney.com/cjsj/zmgzsyl.html
 opencli browser hongli-em wait time 3
 # DOM 取 30Y；或直接 python scripts/fetch_bond_yield.py --force
-opencli browser hongli-em open https://xuangu.eastmoney.com/
 opencli browser hongli-em close
 ```
 
