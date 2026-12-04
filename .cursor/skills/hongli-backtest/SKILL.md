@@ -91,7 +91,7 @@ python scripts/run_pipeline.py --skip-browser --seed 601318 --mode multi
 2. **可量化逻辑只许改 `scripts/`**，不要把规则只写在对话里。
 3. **默认主入口** `run_today_scan.py`：国债 → xuangu(东财股息) → 每票策略 → 买点置顶。
 4. **国债必须真实抓取**：API 优先、失败继续重试（可再走 browser）；抓不到就报错退出，**禁止** `--bond-demo` / 固定 2.5% / 静默默认值。
-5. 粗筛用与策略相同的上一完成派息年重算股息（纠正条件选股字段对一年多派低估，及一派↔多派切换误算）；报告只展示 `em_div_yield_pct`，不写策略股息率字段。
+5. 粗筛用与策略相同的上一完成派息年重算股息（东财 `REPORT_DATE` 区分年报/中报/季报；纠正条件选股字段低估）；报告只展示 `em_div_yield_pct`，不写策略股息率字段。
 6. 每票默认跑多账号回测（`--n 0` 按需建户；`--n N` 固定账号数；`--skip-backtest` 可跳过）。
 7. browser：session `hongli-em`；`browser` 子命令不要加 `-f json`。
 8. 价格口径：技术指标用**前复权**；成交/派息入账用**不复权**。
