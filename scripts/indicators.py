@@ -1,19 +1,10 @@
-"""Technical indicators: Bollinger, %b, bandwidth, RSI, MFI, volume MA."""
+"""Technical indicators: Bollinger, %b, bandwidth."""
 from __future__ import annotations
 
 import numpy as np
 import pandas as pd
 
-from config import (
-    BB_PERIOD,
-    BB_STD,
-    MFI_PERIOD,
-    RSI_PERIOD,
-    VOL_EXPAND,
-    VOL_MA_PERIOD,
-    VOL_PANIC,
-    VOL_SHRINK,
-)
+from config import BB_PERIOD, BB_STD
 
 
 def bollinger(
@@ -34,46 +25,6 @@ def bollinger(
             "bb_lower": lower,
             "bb_width": width,
             "pct_b": pct_b,
-        }
-    )
-
-
-def rsi(close: pd.Series, period: int = RSI_PERIOD) -> pd.Series:
-    delta = close.diff()
-    gain = delta.clip(lower=0.0)
-    loss = -delta.clip(upper=0.0)
-    avg_gain = gain.ewm(alpha=1 / period, min_periods=period, adjust=False).mean()
-    avg_loss = loss.ewm(alpha=1 / period, min_periods=period, adjust=False).mean()
-    rs = avg_gain / avg_loss.replace(0, np.nan)
-    return 100 - (100 / (1 + rs))
-
-
-def mfi(
-    high: pd.Series,
-    low: pd.Series,
-    close: pd.Series,
-    volume: pd.Series,
-    period: int = MFI_PERIOD,
-) -> pd.Series:
-    tp = (high + low + close) / 3.0
-    mf = tp * volume
-    direction = tp.diff()
-    pos = mf.where(direction > 0, 0.0)
-    neg = mf.where(direction < 0, 0.0)
-    pos_sum = pos.rolling(period).sum()
-    neg_sum = neg.rolling(period).sum().replace(0, np.nan)
-    ratio = pos_sum / neg_sum
-    return 100 - (100 / (1 + ratio))
-
-
-def volume_flags(volume: pd.Series, period: int = VOL_MA_PERIOD) -> pd.DataFrame:
-    vol_ma = volume.rolling(period).mean()
-    return pd.DataFrame(
-        {
-            "vol_ma": vol_ma,
-            "vol_expand": volume >= VOL_EXPAND * vol_ma,
-            "vol_panic": volume >= VOL_PANIC * vol_ma,
-            "vol_shrink": volume <= VOL_SHRINK * vol_ma,
         }
     )
 
@@ -104,14 +55,10 @@ def resample_ohlcv(daily: pd.DataFrame, rule: str) -> pd.DataFrame:
 
 
 def attach_daily_indicators(qfq: pd.DataFrame) -> pd.DataFrame:
-    """Compute day BB/%b/RSI/MFI on forward-adjusted daily bars."""
+    """Compute day BB/%b on forward-adjusted daily bars."""
     out = qfq.copy()
     bb = bollinger(out["close"])
-    out = pd.concat([out, bb], axis=1)
-    out["rsi"] = rsi(out["close"])
-    out["mfi"] = mfi(out["high"], out["low"], out["close"], out["volume"])
-    out = pd.concat([out, volume_flags(out["volume"])], axis=1)
-    return out
+    return pd.concat([out, bb], axis=1)
 
 
 def _forming_tf_bollinger(
@@ -123,7 +70,7 @@ def _forming_tf_bollinger(
 
     例：10 月 15 日 → 用含当日收盘的当周/当月 K 重算中轨与 %b（与日线同一口径）。
     """
-    cols = ["bb_mid", "bb_upper", "bb_lower", "bb_width", "pct_b", "tf_close", "tf_volume"]
+    cols = ["bb_mid", "bb_upper", "bb_lower", "bb_width", "pct_b", "tf_close"]
     out = pd.DataFrame(index=daily.index, columns=cols, dtype=float)
     groups = daily.groupby(daily.index.to_period(period_rule))
     completed_closes: list[float] = []
@@ -144,36 +91,7 @@ def _forming_tf_bollinger(
             out.loc[dt, "tf_close"] = float(row["close"])
 
         completed_closes.append(float(group["close"].iloc[-1]))
-        out.loc[group.index, "tf_volume"] = group["volume"].cumsum()
 
-    # 量能：用已完成期 volume 序列 + 当日 forming volume 做均量判断
-    vol_expand = pd.Series(index=daily.index, dtype=bool)
-    vol_panic = pd.Series(index=daily.index, dtype=bool)
-    vol_shrink = pd.Series(index=daily.index, dtype=bool)
-    vol_ma = pd.Series(index=daily.index, dtype=float)
-
-    completed_volumes = []
-    for _, group in groups:
-        hist_vol = pd.Series(completed_volumes, dtype=float)
-        cum_vol = group["volume"].cumsum()
-        for dt, v in cum_vol.items():
-            vols = pd.concat([hist_vol, pd.Series([float(v)])], ignore_index=True)
-            ma = vols.rolling(VOL_MA_PERIOD).mean().iloc[-1]
-            vol_ma.loc[dt] = ma
-            if pd.isna(ma) or ma <= 0:
-                vol_expand.loc[dt] = False
-                vol_panic.loc[dt] = False
-                vol_shrink.loc[dt] = False
-            else:
-                vol_expand.loc[dt] = v >= VOL_EXPAND * ma
-                vol_panic.loc[dt] = v >= VOL_PANIC * ma
-                vol_shrink.loc[dt] = v <= VOL_SHRINK * ma
-        completed_volumes.append(float(group["volume"].sum()))
-
-    out["vol_ma"] = vol_ma
-    out["vol_expand"] = vol_expand
-    out["vol_panic"] = vol_panic
-    out["vol_shrink"] = vol_shrink
     return out
 
 
@@ -201,10 +119,6 @@ def attach_higher_tf_to_daily(qfq: pd.DataFrame) -> pd.DataFrame:
     out["w_bb_lower"] = w["bb_lower"]
     out["w_bb_width"] = w["bb_width"]
     out["w_pct_b"] = w["pct_b"]
-    out["w_vol_ma"] = w["vol_ma"]
-    out["w_vol_expand"] = w["vol_expand"]
-    out["w_vol_panic"] = w["vol_panic"]
-    out["w_vol_shrink"] = w["vol_shrink"]
     out["w_close"] = w["tf_close"]
 
     out["m_bb_mid"] = m["bb_mid"]
