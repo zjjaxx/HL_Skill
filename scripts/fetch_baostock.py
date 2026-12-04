@@ -4,13 +4,13 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-import urllib.parse
-import urllib.request
 from contextlib import contextmanager
 from pathlib import Path
+from urllib.parse import quote
 
 import baostock as bs
 import pandas as pd
+import requests
 
 from config import CACHE_DIR
 
@@ -32,6 +32,7 @@ _EMPTY_DIV_COLS = [
     "dividStocksPs",
     "dividCashStock",
     "dividReserveToStockPs",
+    "dividReportDate",  # 东财 REPORT_DATE；BaoStock 无此字段时为空
 ]
 
 _login_depth = 0
@@ -282,9 +283,9 @@ def _em_secid(symbol: str) -> str:
 
 
 def _http_json(url: str, timeout: int = 60) -> dict:
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    resp = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=timeout)
+    resp.raise_for_status()
+    return resp.json()
 
 
 def fetch_kline_eastmoney(symbol: str, start: str, end: str, *, qfq: bool) -> pd.DataFrame:
@@ -330,9 +331,9 @@ def fetch_kline_eastmoney(symbol: str, start: str, end: str, *, qfq: bool) -> pd
 
 
 def fetch_dividend_eastmoney(symbol: str) -> pd.DataFrame:
-    """东财分红 → BaoStock 兼容列（每股税前派息）。"""
+    """东财分红 → BaoStock 兼容列（每股税前派息 + 报告期 REPORT_DATE）。"""
     num = to_bs_code(symbol).split(".")[1]
-    filt = urllib.parse.quote(f'(SECURITY_CODE="{num}")')
+    filt = quote(f'(SECURITY_CODE="{num}")')
     url = (
         "https://datacenter-web.eastmoney.com/api/data/v1/get"
         "?sortColumns=NOTICE_DATE&sortTypes=-1&pageSize=100&pageNumber=1"
@@ -357,6 +358,8 @@ def fetch_dividend_eastmoney(symbol: str) -> pd.DataFrame:
             continue
         if cash_ps <= 0:
             continue
+        report = r.get("REPORT_DATE")
+        report_s = str(report)[:10] if report else None
         rows.append(
             {
                 "code": to_bs_code(symbol),
@@ -366,11 +369,46 @@ def fetch_dividend_eastmoney(symbol: str) -> pd.DataFrame:
                 "dividCashPsAfterTax": None,
                 "dividStocksPs": None,
                 "dividCashStock": r.get("IMPL_PLAN_PROFILE"),
+                "dividReportDate": report_s,
             }
         )
     if not rows:
         return pd.DataFrame(columns=_EMPTY_DIV_COLS)
     return pd.DataFrame(rows)
+
+
+def _report_dates_filled(div: pd.DataFrame) -> bool:
+    if div is None or div.empty or "dividReportDate" not in div.columns:
+        return False
+    s = div["dividReportDate"]
+    return bool(s.notna().any() and (s.astype(str).str.strip() != "").any())
+
+
+def enrich_dividend_report_dates(symbol: str, div: pd.DataFrame) -> pd.DataFrame:
+    """用东财 REPORT_DATE 按除权日回填 BaoStock 分红表（已有则跳过）。"""
+    if div is None or div.empty:
+        return div
+    out = div.copy()
+    if _report_dates_filled(out):
+        return out
+    if "dividReportDate" not in out.columns:
+        out["dividReportDate"] = None
+    try:
+        em = fetch_dividend_eastmoney(symbol)
+    except Exception:
+        return out
+    if em.empty or "dividReportDate" not in em.columns:
+        return out
+    em2 = em.dropna(subset=["dividOperateDate", "dividReportDate"]).copy()
+    em2["_ex"] = em2["dividOperateDate"].astype(str).str[:10]
+    em_map = em2.drop_duplicates(subset=["_ex"], keep="first").set_index("_ex")[
+        "dividReportDate"
+    ]
+    if "dividOperateDate" not in out.columns:
+        return out
+    keys = out["dividOperateDate"].astype(str).str[:10]
+    out["dividReportDate"] = keys.map(em_map)
+    return out
 
 
 def fetch_pair_eastmoney(symbol: str, start: str, end: str) -> dict[str, pd.DataFrame]:
@@ -405,6 +443,10 @@ def fetch_pair(
     if cache:
         hit = _try_load_cached_pair(qfq_path, raw_path, div_path, code)
         if hit is not None:
+            div2 = enrich_dividend_report_dates(symbol, hit["dividend"])
+            if not _report_dates_filled(hit["dividend"]) and _report_dates_filled(div2):
+                _write_csv(div2, div_path)
+            hit["dividend"] = div2
             return hit
 
     # 1) BaoStock
@@ -413,7 +455,7 @@ def fetch_pair(
         try:
             qfq = fetch_kline(symbol, start, end, adjustflag="2")
             raw = fetch_kline(symbol, start, end, adjustflag="3")
-            div = fetch_dividend(symbol)
+            div = enrich_dividend_report_dates(symbol, fetch_dividend(symbol))
             if qfq.empty or raw.empty:
                 raise RuntimeError(
                     f"baostock empty kline for {code} {start}..{end} "
