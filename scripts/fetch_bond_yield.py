@@ -6,11 +6,10 @@ import json
 import subprocess
 import sys
 import time
-import urllib.parse
-import urllib.request
 from pathlib import Path
 
 import pandas as pd
+import requests
 
 from config import CACHE_DIR, EASTMONEY_BOND_YIELD, SESSION_NAME
 
@@ -71,8 +70,9 @@ def scrape_eastmoney_bond_api(pages: int = 0) -> pd.DataFrame:
     while page <= total_pages:
         if pages and page > pages:
             break
-        qs = urllib.parse.urlencode(
-            {
+        resp = requests.get(
+            EASTMONEY_BOND_API,
+            params={
                 "type": "RPTA_WEB_TREASURYYIELD",
                 "sty": "ALL",
                 "st": "SOLAR_DATE",
@@ -82,12 +82,12 @@ def scrape_eastmoney_bond_api(pages: int = 0) -> pd.DataFrame:
                 "ps": "500",
                 "pageNo": str(page),
                 "pageNum": str(page),
-            }
+            },
+            headers={"User-Agent": "Mozilla/5.0"},
+            timeout=30,
         )
-        url = f"{EASTMONEY_BOND_API}?{qs}"
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            payload = json.loads(resp.read().decode("utf-8"))
+        resp.raise_for_status()
+        payload = resp.json()
         result = payload.get("result") or {}
         if page == 1:
             total_pages = int(result.get("pages") or 1)
