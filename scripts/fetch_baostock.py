@@ -79,16 +79,14 @@ def baostock_session(*, required: bool = False):
 
 
 def to_bs_code(symbol: str) -> str:
-    s = symbol.strip().lower().replace("sh.", "").replace("sz.", "")
-    s = s.replace("sh", "").replace("sz", "")
-    if "." in symbol.lower():
-        # already sh.600519
-        parts = symbol.lower().split(".")
-        if parts[0] in ("sh", "sz") and parts[1].isdigit():
-            return f"{parts[0]}.{parts[1]}"
-    if s.startswith("6") or s.startswith("9"):
-        return f"sh.{s}"
-    return f"sz.{s}"
+    """Normalize to BaoStock code, e.g. sh.600519 / sz.000001."""
+    s = symbol.strip().lower().replace(".", "")
+    if s.startswith(("sh", "sz")):
+        market, num = s[:2], s[2:]
+    else:
+        market = "sh" if s.startswith(("6", "9")) else "sz"
+        num = s
+    return f"{market}.{num}"
 
 
 def _rs_to_df(rs) -> pd.DataFrame:
@@ -330,8 +328,42 @@ def fetch_kline_eastmoney(symbol: str, start: str, end: str, *, qfq: bool) -> pd
     return df.sort_values("date").reset_index(drop=True)
 
 
-def fetch_dividend_eastmoney(symbol: str) -> pd.DataFrame:
-    """东财分红 → BaoStock 兼容列（每股税前派息 + 报告期 REPORT_DATE）。"""
+def _report_dates_filled(div: pd.DataFrame) -> bool:
+    if div is None or div.empty or "dividReportDate" not in div.columns:
+        return False
+    s = div["dividReportDate"]
+    return bool(s.notna().any() and (s.astype(str).str.strip() != "").any())
+
+
+def dividend_cache_path(symbol: str) -> Path:
+    code = to_bs_code(symbol)
+    return CACHE_DIR / code.replace(".", "_") / "dividend.csv"
+
+
+def load_dividend_cache(symbol: str) -> pd.DataFrame | None:
+    """读取已带报告期的东财分红缓存；无效则 None。"""
+    path = dividend_cache_path(symbol)
+    if not _csv_usable(path, require_date=False):
+        return None
+    try:
+        div = pd.read_csv(path)
+    except Exception:
+        return None
+    if not _report_dates_filled(div):
+        return None
+    return div
+
+
+def fetch_dividend_eastmoney(symbol: str, *, cache: bool = True) -> pd.DataFrame:
+    """东财分红 → BaoStock 兼容列（每股税前派息 + 报告期 REPORT_DATE）。
+
+    cache=True 时读写 data/cache/{sh|sz}_xxxxxx/dividend.csv，供粗筛与回测复用。
+    """
+    if cache:
+        hit = load_dividend_cache(symbol)
+        if hit is not None:
+            return hit
+
     num = to_bs_code(symbol).split(".")[1]
     filt = quote(f'(SECURITY_CODE="{num}")')
     url = (
@@ -372,43 +404,12 @@ def fetch_dividend_eastmoney(symbol: str) -> pd.DataFrame:
                 "dividReportDate": report_s,
             }
         )
-    if not rows:
-        return pd.DataFrame(columns=_EMPTY_DIV_COLS)
-    return pd.DataFrame(rows)
-
-
-def _report_dates_filled(div: pd.DataFrame) -> bool:
-    if div is None or div.empty or "dividReportDate" not in div.columns:
-        return False
-    s = div["dividReportDate"]
-    return bool(s.notna().any() and (s.astype(str).str.strip() != "").any())
-
-
-def enrich_dividend_report_dates(symbol: str, div: pd.DataFrame) -> pd.DataFrame:
-    """用东财 REPORT_DATE 按除权日回填 BaoStock 分红表（已有则跳过）。"""
-    if div is None or div.empty:
-        return div
-    out = div.copy()
-    if _report_dates_filled(out):
-        return out
-    if "dividReportDate" not in out.columns:
-        out["dividReportDate"] = None
-    try:
-        em = fetch_dividend_eastmoney(symbol)
-    except Exception:
-        return out
-    if em.empty or "dividReportDate" not in em.columns:
-        return out
-    em2 = em.dropna(subset=["dividOperateDate", "dividReportDate"]).copy()
-    em2["_ex"] = em2["dividOperateDate"].astype(str).str[:10]
-    em_map = em2.drop_duplicates(subset=["_ex"], keep="first").set_index("_ex")[
-        "dividReportDate"
-    ]
-    if "dividOperateDate" not in out.columns:
-        return out
-    keys = out["dividOperateDate"].astype(str).str[:10]
-    out["dividReportDate"] = keys.map(em_map)
-    return out
+    df = pd.DataFrame(rows) if rows else pd.DataFrame(columns=_EMPTY_DIV_COLS)
+    if cache and _report_dates_filled(df):
+        path = dividend_cache_path(symbol)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _write_csv(df, path)
+    return df
 
 
 def fetch_pair_eastmoney(symbol: str, start: str, end: str) -> dict[str, pd.DataFrame]:
@@ -430,7 +431,7 @@ def fetch_pair(
     end: str,
     cache: bool = True,
 ) -> dict[str, pd.DataFrame]:
-    """Fetch raw + qfq bars and dividends; BaoStock 优先，失败则东财兜底。"""
+    """Fetch raw + qfq bars (BaoStock 优先) and dividends (东财；可复用粗筛缓存)."""
     code = to_bs_code(symbol)
     stem = code.replace(".", "_")
     out_dir = CACHE_DIR / stem
@@ -443,19 +444,19 @@ def fetch_pair(
     if cache:
         hit = _try_load_cached_pair(qfq_path, raw_path, div_path, code)
         if hit is not None:
-            div2 = enrich_dividend_report_dates(symbol, hit["dividend"])
-            if not _report_dates_filled(hit["dividend"]) and _report_dates_filled(div2):
-                _write_csv(div2, div_path)
-            hit["dividend"] = div2
+            if not _report_dates_filled(hit["dividend"]):
+                hit["dividend"] = fetch_dividend_eastmoney(symbol, cache=True)
             return hit
 
-    # 1) BaoStock
+    # 分红与 K 线解耦：粗筛已写入的 dividend.csv 可直接复用
+    div = fetch_dividend_eastmoney(symbol, cache=cache)
+
+    # 1) BaoStock K 线
     try:
         ensure_login()
         try:
             qfq = fetch_kline(symbol, start, end, adjustflag="2")
             raw = fetch_kline(symbol, start, end, adjustflag="3")
-            div = enrich_dividend_report_dates(symbol, fetch_dividend(symbol))
             if qfq.empty or raw.empty:
                 raise RuntimeError(
                     f"baostock empty kline for {code} {start}..{end} "
@@ -464,20 +465,24 @@ def fetch_pair(
             if cache:
                 _write_csv(qfq, qfq_path)
                 _write_csv(raw, raw_path)
-                _write_csv(div, div_path)
             return {"qfq": qfq, "raw": raw, "dividend": div, "code": code}
         finally:
             release_login()
     except Exception:
         pass
 
-    # 2) 东财兜底
-    data = fetch_pair_eastmoney(symbol, start, end)
+    # 2) 东财 K 线兜底（分红走统一缓存入口）
+    qfq = fetch_kline_eastmoney(symbol, start, end, qfq=True)
+    raw = fetch_kline_eastmoney(symbol, start, end, qfq=False)
+    if qfq.empty or raw.empty:
+        raise RuntimeError(
+            f"eastmoney empty kline for {code} {start}..{end} "
+            f"(qfq={len(qfq)}, raw={len(raw)})"
+        )
     if cache:
-        _write_csv(data["qfq"], qfq_path)
-        _write_csv(data["raw"], raw_path)
-        _write_csv(data["dividend"], div_path)
-    return data
+        _write_csv(qfq, qfq_path)
+        _write_csv(raw, raw_path)
+    return {"qfq": qfq, "raw": raw, "dividend": div, "code": code}
 
 
 def main() -> None:

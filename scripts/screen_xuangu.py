@@ -8,7 +8,8 @@
 
 流程：
 1) 按白名单行业分别调东财 search-code（市值+放宽的股息字段，避免半年度分红股被东财「最新股息率」误杀）
-2) 对候选用分红明细按完整一年期次拼接/现价重算，再按 2×30Y 过滤
+2) 对候选用东财分红明细按完整一年期次拼接/现价重算，再按 2×30Y 过滤
+   （分红写入 data/cache/{sh|sz}_*/dividend.csv，后续 fetch_pair 复用）
 3) 落盘 data/cache/xuangu_universe.json
 
 注意：东财条件选股里的「最新股息率」对一年多派标的常只计最近一期（如招行 2.37%），
@@ -21,7 +22,6 @@ import json
 import sys
 from datetime import datetime
 from pathlib import Path
-from urllib.parse import quote
 
 import pandas as pd
 import requests
@@ -36,16 +36,12 @@ from config import (
     XUANGU_INDUSTRY_WHITELIST,
 )
 from dividend_yield import normalize_dividends, trailing_year_dividend
+from fetch_baostock import fetch_dividend_eastmoney
 
 OUT_PATH = CACHE_DIR / "xuangu_universe.json"
 SEARCH_URLS = (
     "https://np-tjxg-g.eastmoney.com/api/smart-tag/stock/v3/pw/search-code",
     "https://np-tjxg-b.eastmoney.com/api/smart-tag/stock/v3/pw/search-code",
-)
-BONUS_URL = (
-    "https://datacenter-web.eastmoney.com/api/data/v1/get"
-    "?sortColumns=NOTICE_DATE&sortTypes=-1&pageSize=50&pageNumber=1"
-    "&reportName=RPT_SHAREBONUS_DET&columns=ALL&source=WEB&client=WEB"
 )
 
 # 东财「最新股息率」字段对一年多派常只计最近一期；API 预筛放宽以免漏招行等
@@ -187,67 +183,28 @@ def _search_pages(key: str, page_size: int = 100) -> list[dict]:
     return rows
 
 
-def _fetch_cash_divs_per_share(
-    code: str,
-) -> list[tuple[datetime, float, datetime | None]]:
-    """已实施现金派息：(除权日, 每股派息元, 报告期)。PRETAX_BONUS_RMB 为每 10 股派息。"""
-    filt = quote(f'(SECURITY_CODE="{code}")')
-    url = f"{BONUS_URL}&filter={filt}"
-    try:
-        body = _http_json(url, timeout=45)
-    except Exception:
-        return []
-    data = ((body.get("result") or {}).get("data")) or []
-    out: list[tuple[datetime, float, datetime | None]] = []
-    for r in data:
-        pretax = r.get("PRETAX_BONUS_RMB")
-        ex = r.get("EX_DIVIDEND_DATE")
-        prog = str(r.get("ASSIGN_PROGRESS") or "")
-        if pretax is None or not ex or "实施" not in prog:
-            continue
-        try:
-            ps = float(pretax) / 10.0
-            dt = datetime.strptime(str(ex)[:10], "%Y-%m-%d")
-        except (TypeError, ValueError):
-            continue
-        report_dt: datetime | None = None
-        report = r.get("REPORT_DATE")
-        if report:
-            try:
-                report_dt = datetime.strptime(str(report)[:10], "%Y-%m-%d")
-            except (TypeError, ValueError):
-                report_dt = None
-        if ps > 0:
-            out.append((dt, ps, report_dt))
-    return out
-
-
 def em_ttm_div_yield_pct(
     code: str,
     price: float,
     *,
     asof: datetime | None = None,
-    cache: dict[str, list[tuple[datetime, float, datetime | None]]] | None = None,
+    cache: dict[str, pd.DataFrame] | None = None,
 ) -> float | None:
-    """完整一年报告期每股股息 / 现价 × 100（与策略 trailing_year_dividend 同口径）。"""
+    """完整一年报告期每股股息 / 现价 × 100（与策略 trailing_year_dividend 同口径）。
+
+    走 fetch_dividend_eastmoney（落盘 dividend.csv），供后续 fetch_pair 复用。
+    """
     if price is None or price <= 0:
         return None
     asof = asof or datetime.now()
     if cache is not None and code in cache:
-        divs = cache[code]
+        raw = cache[code]
     else:
-        divs = _fetch_cash_divs_per_share(code)
+        raw = fetch_dividend_eastmoney(code, cache=True)
         if cache is not None:
-            cache[code] = divs
-    if not divs:
+            cache[code] = raw
+    if raw is None or raw.empty:
         return None
-    raw = pd.DataFrame(
-        {
-            "ex_date": [dt for dt, _, _ in divs],
-            "cash_ps": [ps for _, ps, _ in divs],
-            "report_date": [rd for _, _, rd in divs],
-        }
-    )
     dps = trailing_year_dividend(normalize_dividends(raw), asof)
     if dps <= 0:
         return None
@@ -301,7 +258,7 @@ def fetch_xuangu_cap_yield(
         seen.add(r["code"])
         candidates.append(r)
 
-    div_cache: dict[str, list[tuple[datetime, float]]] = {}
+    div_cache: dict[str, pd.DataFrame] = {}
     asof = datetime.now()
     out: list[dict] = []
     for r in candidates:
@@ -315,7 +272,10 @@ def fetch_xuangu_cap_yield(
             continue
         r = dict(r)
         r["em_div_yield_pct"] = round(float(ttm), 4)
-        r["em_yield_source"] = "ttm_bonus" if r["code"] in div_cache else "em_field_fallback"
+        hit = div_cache.get(r["code"])
+        r["em_yield_source"] = (
+            "ttm_bonus" if hit is not None and not hit.empty else "em_field_fallback"
+        )
         out.append(r)
 
     out.sort(
