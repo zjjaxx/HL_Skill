@@ -68,13 +68,13 @@ def evaluate_buy_conditions(row: pd.Series) -> dict:
     pct_b = _safe_float(row.get("pct_b"))
     hard_ok = bool(row.get("hard_ok")) if not pd.isna(row.get("hard_ok")) else False
 
+    yield_pctile_ok = (
+        yield_pctile is not None and yield_pctile >= YIELD_PERCENTILE_BUY
+    )
     cond = {
         "hard_ok": hard_ok,
         "month_pos_ok": (
             week_close is not None and m_bb_mid is not None and week_close <= m_bb_mid
-        ),
-        "yield_pctile_ok": (
-            yield_pctile is not None and yield_pctile >= YIELD_PERCENTILE_BUY
         ),
         "week_pctb_ok": w_pct_b is not None and w_pct_b <= WEEK_PCTB_BUY_MAX,
         "day_low_gt_mid": low is not None and bb_mid is not None and low > bb_mid,
@@ -82,9 +82,10 @@ def evaluate_buy_conditions(row: pd.Series) -> dict:
             pct_b is not None and pct_b > DAY_PCTB_BUY_LOW and pct_b <= DAY_PCTB_BUY_HIGH
         ),
     }
+    # 分位不进买入；仍记入 values 供报告参考 / 卖出阶梯对照
     cond["buy_signal"] = all(cond.values())
     return {
-        "conditions": cond,
+        "conditions": {**cond, "yield_pctile_ok": yield_pctile_ok},
         "values": {
             "hard_ok": hard_ok,
             "w_close": week_close,
@@ -104,7 +105,7 @@ def evaluate_buy_conditions(row: pd.Series) -> dict:
             "m_bb_upper": _safe_float(row.get("m_bb_upper")),
         },
         "thresholds": {
-            "yield_pctile_min": YIELD_PERCENTILE_BUY,
+            "yield_pctile_ref": YIELD_PERCENTILE_BUY,
             "week_pctb_max": WEEK_PCTB_BUY_MAX,
             "day_pctb_low": DAY_PCTB_BUY_LOW,
             "day_pctb_high": DAY_PCTB_BUY_HIGH,
@@ -315,11 +316,13 @@ def _write_detail_block(lines: list[str], r: dict) -> None:
     lines.append("| 子项 | 结果 |")
     lines.append("|---|---|")
     lines.append(f"| 股息 ≥ 2×30Y | {_cond_mark(r.get('yield_vs_bond_ok'))} |")
-    lines.append(f"| 分位 ≥ 80% | {_cond_mark(cond.get('yield_pctile_ok'))} |")
     lines.append(f"| 连续 3 年分红 | {_cond_mark(r.get('consec_div'))} |")
     lines.append(f"| 分红稳定（同比跌幅≤30%） | {_cond_mark(r.get('div_stable'))} |")
     lines.append(f"| 现金流合计覆盖分红 | {_cond_mark(r.get('cashflow_ok'))} |")
     lines.append(f"| 市值 ≥ {MARKET_CAP_MIN_YI:g} 亿 | {_cond_mark(r.get('cap_ok'))} |")
+    lines.append(
+        f"| 分位 ≥ 80%（参考，不卡买入） | {_cond_mark(cond.get('yield_pctile_ok'))} |"
+    )
     lines.append("")
     lines.append("#### 买入条件检查")
     lines.append("")
@@ -327,7 +330,7 @@ def _write_detail_block(lines: list[str], r: dict) -> None:
     lines.append("|---|---|---|---|---|")
     lines.append(
         f"| 0 | hard_ok | {_cond_mark(cond.get('hard_ok'))} | - |"
-        f" 股息×国债/分位/连分/分红稳/现金流合计/市值 |"
+        f" 股息×国债/连分/分红稳/现金流合计/市值 |"
     )
     lines.append(
         f"| 1 | 价 ≤ 当月 forming 中轨 | {_cond_mark(cond.get('month_pos_ok'))} |"
