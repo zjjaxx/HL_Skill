@@ -1,4 +1,4 @@
-"""基本面硬门槛：股息率≥2×30Y国债、连续3年分红、分红稳定、现金流合计覆盖、市值≥门槛."""
+"""基本面硬门槛：股息率≥2×30Y国债、连续3年分红、分红稳定、现金流合计覆盖、市值≥门槛（不含买入分位）."""
 from __future__ import annotations
 
 import json
@@ -264,7 +264,8 @@ def attach_fundamental_columns(
 ) -> pd.DataFrame:
     """
     Attach daily fundamental flags used by signals.
-    hard_ok = 股息×国债 + 分位≥80% + 连续3年分红 + 分红稳定 + 现金流合计覆盖 + 市值。
+    hard_ok = 股息×国债 + 连续3年分红 + 分红稳定 + 现金流合计覆盖 + 市值。
+    股息历史分位不进买入硬门槛（仍算 yield_pctile / yield_pctile_ok，供卖出阶梯与报告参考）。
     市值未传入且 default_pass_cap_cf=True 时市值默认通过（回测简化）；
     现金流数据不足时不通过（不再默认放过）。
     """
@@ -339,6 +340,7 @@ def attach_fundamental_columns(
     out["cashflow_yearly_ok"] = cf_yearly_ok  # 逐年覆盖（仅诊断，不进 hard_ok）
     out["cashflow_sum_ok"] = out["cashflow_ok"]  # 兼容旧列名
     out["yield_vs_bond_ok"] = out["div_yield_pct"] >= TREASURY_YIELD_MULTIPLIER * out["bond_30y_pct"]
+    # 仅诊断/报告；不进 hard_ok。卖出阶梯用 yield_pctile 数值本身。
     out["yield_pctile_ok"] = out["yield_pctile"] >= YIELD_PERCENTILE_BUY
     if market_cap_yi is None and default_pass_cap_cf:
         out["cap_ok"] = True
@@ -348,7 +350,6 @@ def attach_fundamental_columns(
         out["cap_ok"] = market_cap_yi >= MARKET_CAP_MIN_YI
     out["hard_ok"] = (
         out["yield_vs_bond_ok"]
-        & out["yield_pctile_ok"].fillna(False)
         & out["consec_div"]
         & out["div_stable"]
         & out["cashflow_ok"]
@@ -357,7 +358,6 @@ def attach_fundamental_columns(
     # 对照：无分红稳定（现金流同为合计）
     out["hard_ok_old"] = (
         out["yield_vs_bond_ok"]
-        & out["yield_pctile_ok"].fillna(False)
         & out["consec_div"]
         & out["cashflow_ok"]
         & out["cap_ok"]
