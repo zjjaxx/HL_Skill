@@ -16,8 +16,10 @@ from config import (
 )
 from dividend_yield import normalize_dividends, trailing_year_dividend
 from fetch_baostock import (
-    baostock_session,
+    ensure_login,
     fetch_annual_cfo_and_shares,
+    is_logged_in,
+    release_login,
     to_bs_code,
 )
 
@@ -296,7 +298,8 @@ def attach_fundamental_columns(
     out["div_yield_pct"] = out["div_yield"] * 100
     out["yield_pctile"] = ypct.reindex(out.index)
 
-    # 现金流按日 asof（年报披露日之前不用未披露年份）；年报数据磁盘缓存
+    # 现金流按日 asof（年报披露日之前不用未披露年份）；年报磁盘缓存。
+    # 全命中缓存时不 login；缺缓存且外层未持有会话时才临时登录一次。
     bond_vals = []
     cons = []
     stable_ok: list[bool] = []
@@ -304,7 +307,25 @@ def attach_fundamental_columns(
     cf_yearly_ok: list[bool] = []
     cf_memo: dict[tuple[int, ...] | None, tuple[bool, bool]] = {}
     stable_memo: dict[int, bool] = {}
-    with baostock_session():
+
+    cache_probe = _load_annual_fund_cache(symbol)
+    need_years: set[int] = set()
+    if len(out.index):
+        y_hi = int(pd.Timestamp(out.index.max()).year) - 1
+        y_lo = int(pd.Timestamp(out.index.min()).year) - (DIVIDEND_YEARS + 5)
+        for y in range(y_lo, y_hi + 1):
+            if str(y) not in cache_probe:
+                need_years.add(y)
+
+    own_login = False
+    if need_years and not is_logged_in():
+        try:
+            ensure_login()
+            own_login = True
+        except RuntimeError:
+            own_login = False
+    logged = is_logged_in()
+    try:
         for dt in out.index:
             by = asof_yield(bond, dt) if bond is not None and not bond.empty else np.nan
             bond_vals.append(by)
@@ -316,14 +337,14 @@ def attach_fundamental_columns(
                     dividend_stable(divs, ts) if not divs.empty else False
                 )
             stable_ok.append(stable_memo[ykey])
-            years = _fiscal_years_for_asof(symbol, ts, logged_in=True)
+            years = _fiscal_years_for_asof(symbol, ts, logged_in=logged)
             key: tuple[int, ...] | None = tuple(years) if years else None
             if key not in cf_memo:
                 if key is None:
                     cf_memo[key] = (False, False)
                 else:
                     yearly, summed = cashflow_coverage_flags(
-                        symbol, divs, ts, logged_in=True
+                        symbol, divs, ts, logged_in=logged
                     )
                     cf_memo[key] = (
                         bool(yearly) if yearly is not None else False,
@@ -332,6 +353,9 @@ def attach_fundamental_columns(
             y_ok, s_ok = cf_memo[key]
             cf_yearly_ok.append(y_ok)
             cf_ok.append(s_ok)
+    finally:
+        if own_login:
+            release_login()
 
     out["bond_30y_pct"] = bond_vals
     out["consec_div"] = cons
