@@ -116,8 +116,8 @@ class MultiAccountEngine:
             if a.busy:
                 busy += 1
             if a.busy or a.cost > 0:
-                # 本金浮亏路径 = 已实现(卖出回笼+股息) + 余仓×不复权收盘
-                a.equity_path.append((dt, a.realized + a.shares * px))
+                # 本金浮亏路径 = 已实现(卖出回笼+股息) + 余仓×不复权收盘；附带不复权价供回本天数
+                a.equity_path.append((dt, a.realized + a.shares * px, px))
         self.peak_busy = max(self.peak_busy, busy)
 
     def _credit_dividend(self, dt: pd.Timestamp) -> None:
@@ -215,7 +215,14 @@ class MultiAccountEngine:
             self._close_round(a, dt)
 
     def _round_payload(self, a: Account, *, status: str, exit_date: pd.Timestamp | None, path) -> dict:
-        m = round_metrics(cost=a.cost, path=path, entry_date=a.entry_date, exit_date=exit_date)
+        m = round_metrics(
+            cost=a.cost,
+            path=path,
+            entry_date=a.entry_date,
+            exit_date=exit_date,
+            entry_price=a.entry_price,
+            sell_legs=a.sell_legs,
+        )
         m.update(
             {
                 "account": a.aid,
@@ -243,7 +250,8 @@ class MultiAccountEngine:
         a.sell_legs = []
 
     def _close_round(self, a: Account, dt: pd.Timestamp) -> None:
-        path = a.equity_path + [(dt, a.realized)]
+        px = float(self.raw_close.loc[dt])
+        path = a.equity_path + [(dt, a.realized, px)]
         self.rounds.append(self._round_payload(a, status="closed", exit_date=dt, path=path))
         self._reset_round_state(a)
 
@@ -252,9 +260,9 @@ class MultiAccountEngine:
         mtm_eq = a.realized + a.shares * px
         path = list(a.equity_path)
         if path and path[-1][0] == dt:
-            path[-1] = (dt, mtm_eq)
+            path[-1] = (dt, mtm_eq, px)
         else:
-            path.append((dt, mtm_eq))
+            path.append((dt, mtm_eq, px))
         m = self._round_payload(a, status="open", exit_date=None, path=path)
         remain_pct = (a.shares / a.entry_shares) if a.entry_shares > 0 else 0.0
         m.update(
@@ -270,14 +278,17 @@ class MultiAccountEngine:
     def _trim_logic(self, a: Account, row: pd.Series, dt: pd.Timestamp, px: float) -> None:
         if not a.busy:
             return
+        # 周上/月上：卖出价仍低于买入价则作废，不标记已减仓，等后续再触发且价≥买入价
         if (not a.week_trimmed) and bool(row.get("sell_week_trim")):
-            self._sell(a, dt, px, a.shares * WEEK_TRIM_RATIO, "week_upper")
-            a.week_trimmed = True
+            if a.entry_price > 0 and px >= a.entry_price:
+                self._sell(a, dt, px, a.shares * WEEK_TRIM_RATIO, "week_upper")
+                a.week_trimmed = True
         if not a.busy:
             return
         if (not a.month_trimmed) and bool(row.get("sell_month_trim")):
-            self._sell(a, dt, px, a.shares * MONTH_TRIM_RATIO, "month_upper")
-            a.month_trimmed = True
+            if a.entry_price > 0 and px >= a.entry_price:
+                self._sell(a, dt, px, a.shares * MONTH_TRIM_RATIO, "month_upper")
+                a.month_trimmed = True
         if not a.busy:
             return
 
