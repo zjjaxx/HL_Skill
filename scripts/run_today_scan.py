@@ -699,7 +699,11 @@ def main() -> None:
     p = argparse.ArgumentParser(
         description="Today scan: bond → xuangu → strategy+backtest per stock → report"
     )
-    p.add_argument("--start", default="2018-01-01")
+    p.add_argument(
+        "--start",
+        default="2000-01-01",
+        help="已由 build_features 固定为 2000-01-01，传入无效",
+    )
     p.add_argument("--end", default=pd.Timestamp.today().strftime("%Y-%m-%d"))
     p.add_argument("--min-cap-yi", type=float, default=MARKET_CAP_MIN_YI)
     p.add_argument("--force-bond", action="store_true")
