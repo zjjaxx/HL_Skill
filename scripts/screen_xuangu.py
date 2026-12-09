@@ -192,7 +192,7 @@ def em_ttm_div_yield_pct(
 ) -> float | None:
     """完整一年报告期每股股息 / 现价 × 100（与策略 trailing_year_dividend 同口径）。
 
-    走 fetch_dividend_eastmoney（落盘 dividend.csv），供后续 fetch_pair 复用。
+    含已公告未除权（董事会/股东大会/预案）；走 fetch_dividend_eastmoney 落盘复用。
     """
     if price is None or price <= 0:
         return None
