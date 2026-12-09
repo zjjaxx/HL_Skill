@@ -38,71 +38,40 @@ def report_kind_from_date(report_date: pd.Timestamp | date | None) -> str | None
 
 def normalize_dividends(raw: pd.DataFrame) -> pd.DataFrame:
     """
-    Normalize dividend table to: ex_date, cash_ps, year, month[, report_date, report_kind, report_year].
+    东财分红表 → ex_date / cash_ps / report_date / report_kind / report_year [/ implemented]。
 
-    Expects operate/ex-date + cash per share; optional REPORT_DATE / report_date / dividReportDate.
+    约定列：dividOperateDate、dividCashPsBeforeTax、dividReportDate
+    （可选 dividImplemented：未除权预案为 False，仍参与股息率，不参与现金入账）。
     """
-    df = raw.copy()
-    # BaoStock: dividOperateDate, dividCashPsBeforeTax
-    date_col = next(
-        (
-            c
-            for c in (
-                "dividOperateDate",
-                "ex_date",
-                "divideDate",
-                "dividPayDate",
-            )
-            if c in df.columns
-        ),
-        None,
-    )
-    cash_col = next(
-        (
-            c
-            for c in (
-                "dividCashPsBeforeTax",
-                "cash_ps",
-                "dividCashPsAfterTax",
-            )
-            if c in df.columns
-        ),
-        None,
-    )
-    if date_col is None or cash_col is None:
-        raise ValueError(f"cannot find dividend columns in {list(df.columns)}")
-
-    report_col = next(
-        (
-            c
-            for c in (
-                "report_date",
-                "REPORT_DATE",
-                "dividReportDate",
-            )
-            if c in df.columns
-        ),
-        None,
-    )
+    df = raw.copy()                                                            
+    need = ("dividOperateDate", "dividCashPsBeforeTax", "dividReportDate")
+    missing = [c for c in need if c not in df.columns]
+    if missing:
+        raise ValueError(f"missing dividend columns {missing} in {list(df.columns)}")
 
     out = pd.DataFrame(
         {
-            "ex_date": pd.to_datetime(df[date_col], errors="coerce"),
-            "cash_ps": pd.to_numeric(df[cash_col], errors="coerce"),
+            "ex_date": pd.to_datetime(df["dividOperateDate"], errors="coerce"),
+            "cash_ps": pd.to_numeric(df["dividCashPsBeforeTax"], errors="coerce"),
+            "report_date": pd.to_datetime(df["dividReportDate"], errors="coerce"),
         }
     )
-    if report_col is not None:
-        out["report_date"] = pd.to_datetime(df[report_col], errors="coerce")
+    # CSV 读回可能是 bool / "True" / "False"；统一成是否已实施
+    if "dividImplemented" in df.columns:
+        out["implemented"] = (
+            df["dividImplemented"].astype(str).str.strip().str.lower().isin(("true", "1"))
+        )
     else:
-        out["report_date"] = pd.NaT
+        out["implemented"] = True  # 旧缓存只有已实施行
 
     out = out.dropna(subset=["ex_date"])
     out = out[out["cash_ps"] > 0].sort_values("ex_date").reset_index(drop=True)
-    # 同日重复行（同金额）→ 按除权日去重；若报告期不同则先按 (ex_date, report_date) 聚合
+    # 同生效日+同报告期合并；同报告期「预案→实施」保留两行（不同生效日），
+    # trailing 按 asof 取最新，避免除权前把已公告金额丢掉
     if out["report_date"].notna().any():
         out = (
-            out.groupby(["ex_date", "report_date"], as_index=False, dropna=False)["cash_ps"]
-            .sum()
+            out.groupby(["ex_date", "report_date"], as_index=False, dropna=False)
+            .agg({"cash_ps": "sum", "implemented": "max"})
             .sort_values("ex_date")
             .reset_index(drop=True)
         )
@@ -120,12 +89,12 @@ def _trailing_by_report_year(d: pd.DataFrame) -> float:
     """
     按报告期类型模板拼接（须有 REPORT_DATE；否则抛错中断）：
 
-    1) 最近已除权年报（12-31）所属会计年 = Y*
+    1) 最近已实施年报（12-31）所属会计年 = Y*
     2) 模板 = Y* 年内出现过的报告类型（annual/interim/q1/q3/…）
-    3) 每种类型取 asof 前最新一笔金额后加总
+    3) 每种类型取 asof 前最新一笔金额后加总（含已公告未除权）
 
     例：成都银行 Y*=2025 仅年报 → 模板 {annual}，2026 中报不进模板，股息=年报。
-    例：已两派公司 Y* 含中报+年报 → 新中报落地后用「新中报 + 最近年报」拼接。
+    例：已两派公司 Y* 含中报+年报 → 新中报（含董事会预案）+ 最近年报拼接。
     """
     has_report = d["report_date"].notna()
     if not has_report.any():
@@ -135,8 +104,13 @@ def _trailing_by_report_year(d: pd.DataFrame) -> float:
         )
 
     use = d.loc[has_report].copy()
-    annuals = use[use["report_kind"] == "annual"]
+    if "implemented" not in use.columns:
+        use["implemented"] = True
+    # 定 Y*：优先已实施年报；没有再退到未除权年报；再没有则按最近报告年加总
+    annuals = use[(use["report_kind"] == "annual") & use["implemented"]]
     if annuals.empty:
+        annuals = use[use["report_kind"] == "annual"]
+    if annuals.empty:  # 只有中报/季报，无年报
         y = int(use["report_year"].max())
         return float(use.loc[use["report_year"] == y, "cash_ps"].sum())
 
@@ -161,10 +135,10 @@ def _trailing_by_report_year(d: pd.DataFrame) -> float:
 
 def trailing_year_dividend(divs: pd.DataFrame, asof: pd.Timestamp | date) -> float:
     """
-    上一完成派息年每股股息（必须有东财 REPORT_DATE）。
+    完整一年每股股息（必须有东财 REPORT_DATE）。
 
-    以最近已除权年报所属会计年的报告类型为模板，对各类型取最新一期后加总。
-    有派息但无有效报告期时抛 ValueError，中断调用方脚本。
+    以最近已实施年报所属会计年的报告类型为模板，对各类型取最新一期后加总；
+    已公告未除权（董事会/股东大会/预案）在公告日起计入。
     """
     asof = pd.Timestamp(asof)
     if divs.empty:
@@ -180,6 +154,8 @@ def trailing_year_dividend(divs: pd.DataFrame, asof: pd.Timestamp | date) -> flo
         d["report_kind"] = d["report_date"].map(report_kind_from_date)
     if "report_year" not in d.columns:
         d["report_year"] = pd.to_datetime(d["report_date"], errors="coerce").dt.year
+    if "implemented" not in d.columns:
+        d["implemented"] = True
 
     return _trailing_by_report_year(d)
 
@@ -217,11 +193,15 @@ def yield_percentile_series(div_yield: pd.Series) -> pd.Series:
 
 
 def cash_dividends_on_date(divs: pd.DataFrame, dt: pd.Timestamp) -> float:
-    """每股现金派息（除权日入账）."""
+    """每股现金派息（仅已实施除权日入账；预案公告日不入账）."""
     if divs.empty:
         return 0.0
-    hit = divs[divs["ex_date"] == pd.Timestamp(dt).normalize()]
+    use = divs
+    if "implemented" in divs.columns:
+        use = divs[divs["implemented"]]
+        if use.empty:
+            return 0.0
+    hit = use[use["ex_date"] == pd.Timestamp(dt).normalize()]
     if hit.empty:
-        # tolerate date-only compare
-        hit = divs[divs["ex_date"].dt.normalize() == pd.Timestamp(dt).normalize()]
+        hit = use[use["ex_date"].dt.normalize() == pd.Timestamp(dt).normalize()]
     return float(hit["cash_ps"].sum()) if not hit.empty else 0.0
