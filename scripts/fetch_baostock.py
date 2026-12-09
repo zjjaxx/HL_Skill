@@ -45,6 +45,10 @@ def _dividend_implemented(prog: str) -> bool:
 _login_depth = 0
 
 
+def is_logged_in() -> bool:
+    return _login_depth > 0
+
+
 def ensure_login() -> None:
     """引用计数登录：嵌套安全，depth>0 时不重复 login。"""
     global _login_depth
@@ -211,9 +215,12 @@ def fetch_annual_cfo_and_shares(
     BaoStock 现金流接口只有比率：CFO ≈ CFOToNP × netProfit
     （缺省时退 CFOToOR/CFOToGr × 营收）。
     """
-    own_login = not logged_in
-    if own_login:
+    # logged_in 保留兼容；实际以 is_logged_in() 为准，避免外层已登录时误 logout
+    _ = logged_in
+    own_login = False
+    if not is_logged_in():
         ensure_login()
+        own_login = True
     try:
         profit = fetch_profit(symbol, year, quarter=4)
         cf = fetch_cash_flow(symbol, year, quarter=4)
@@ -279,6 +286,67 @@ def _try_load_cached_pair(
         _invalidate(qfq_path, raw_path, div_path)
         return None
     return {"qfq": qfq, "raw": raw, "dividend": div, "code": code}
+
+
+def _parse_cache_end(path: Path, start: str) -> str | None:
+    """qfq_{start}_{end}.csv → end；不匹配则 None。"""
+    prefix = f"qfq_{start}_"
+    name = path.name
+    if not (name.startswith(prefix) and name.endswith(".csv")):
+        return None
+    return name[len(prefix) : -len(".csv")]
+
+
+def _resolve_cached_kline_paths(
+    out_dir: Path, start: str, end: str
+) -> tuple[Path, Path] | None:
+    """
+    解析可用 K 线缓存路径。
+
+    优先精确匹配 qfq_{start}_{end}.csv；
+    否则复用同 start 下 end 最新且缓存最后交易日已覆盖到请求 end
+    （或缓存 end ≥ 请求 end）的文件，避免「换日历日就整段重拉」。
+    """
+    exact_qfq = out_dir / f"qfq_{start}_{end}.csv"
+    exact_raw = out_dir / f"raw_{start}_{end}.csv"
+    if _csv_usable(exact_qfq, require_date=True) and _csv_usable(exact_raw, require_date=True):
+        return exact_qfq, exact_raw
+
+    end_ts = pd.Timestamp(end)
+    candidates: list[tuple[pd.Timestamp, Path, Path]] = []
+    for qfq_path in out_dir.glob(f"qfq_{start}_*.csv"):
+        end_s = _parse_cache_end(qfq_path, start)
+        if not end_s:
+            continue
+        raw_path = out_dir / f"raw_{start}_{end_s}.csv"
+        if not _csv_usable(raw_path, require_date=True):
+            continue
+        try:
+            cache_end = pd.Timestamp(end_s)
+        except Exception:
+            continue
+        candidates.append((cache_end, qfq_path, raw_path))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda x: x[0], reverse=True)
+    for cache_end, qfq_path, raw_path in candidates:
+        # 缓存文件名 end 已 ≥ 请求 end → 可截断复用
+        if cache_end >= end_ts:
+            return qfq_path, raw_path
+        try:
+            last = pd.read_csv(qfq_path, usecols=["date"], parse_dates=["date"])["date"].max()
+        except Exception:
+            continue
+        if pd.isna(last):
+            continue
+        last_ts = pd.Timestamp(last).normalize()
+        # 文件内最后交易日已覆盖请求 end（含：请求日非交易日、缓存仍停在上一交易日）
+        if last_ts >= end_ts:
+            return qfq_path, raw_path
+        # 请求 end 为「今天」且缓存只落后日历日（周末/节假日）：避免无行情日重复全量拉取
+        if end_ts.normalize() == pd.Timestamp.today().normalize() and (end_ts - last_ts).days <= 4:
+            return qfq_path, raw_path
+    return None
 
 
 def _em_secid(symbol: str) -> str:
@@ -463,23 +531,32 @@ def fetch_pair(
     out_dir = CACHE_DIR / stem
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    # 写入仍用请求 end，便于精确命中；读取可复用同 start 的较新/已覆盖缓存
     qfq_path = out_dir / f"qfq_{start}_{end}.csv"
     raw_path = out_dir / f"raw_{start}_{end}.csv"
     div_path = out_dir / "dividend.csv"
 
     if cache:
-        hit = _try_load_cached_pair(qfq_path, raw_path, div_path, code)
-        if hit is not None:
-            if not _report_dates_filled(hit["dividend"]):
-                hit["dividend"] = fetch_dividend_eastmoney(symbol, cache=True)
-            return hit
+        resolved = _resolve_cached_kline_paths(out_dir, start, end)
+        if resolved is not None:
+            hit = _try_load_cached_pair(resolved[0], resolved[1], div_path, code)
+            if hit is not None:
+                end_ts = pd.Timestamp(end)
+                hit["qfq"] = hit["qfq"][hit["qfq"]["date"] <= end_ts].copy()
+                hit["raw"] = hit["raw"][hit["raw"]["date"] <= end_ts].copy()
+                if not hit["qfq"].empty and not hit["raw"].empty:
+                    if not _report_dates_filled(hit["dividend"]):
+                        hit["dividend"] = fetch_dividend_eastmoney(symbol, cache=True)
+                    return hit
 
     # 分红与 K 线解耦：粗筛已写入的 dividend.csv 可直接复用
     div = fetch_dividend_eastmoney(symbol, cache=cache)
 
-    # 1) BaoStock K 线
+    # 1) BaoStock K 线（已在外层 session 时不重复 login/logout）
     try:
-        ensure_login()
+        own_login = not is_logged_in()
+        if own_login:
+            ensure_login()
         try:
             qfq = fetch_kline(symbol, start, end, adjustflag="2")
             raw = fetch_kline(symbol, start, end, adjustflag="3")
@@ -493,7 +570,8 @@ def fetch_pair(
                 _write_csv(raw, raw_path)
             return {"qfq": qfq, "raw": raw, "dividend": div, "code": code}
         finally:
-            release_login()
+            if own_login:
+                release_login()
     except Exception:
         pass
 
