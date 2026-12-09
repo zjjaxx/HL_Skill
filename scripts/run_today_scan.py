@@ -184,7 +184,17 @@ def _snapshot_from_row(row: pd.Series | None) -> dict:
     }
 
 
-def _sanitize_sell_legs(legs) -> list[dict]:
+def _days_between(start, end) -> int | None:
+    """日历天数间隔；任一侧缺失则 None。"""
+    if start is None or end is None:
+        return None
+    try:
+        return int((pd.Timestamp(end) - pd.Timestamp(start)).days)
+    except (TypeError, ValueError):
+        return None
+
+
+def _sanitize_sell_legs(legs, entry_date=None) -> list[dict]:
     out: list[dict] = []
     for leg in legs or []:
         out.append(
@@ -197,14 +207,25 @@ def _sanitize_sell_legs(legs) -> list[dict]:
                 "gain_pct": _safe_float(leg.get("gain_pct")),
                 "remain_shares": _safe_float(leg.get("remain_shares")),
                 "remain_pct": _safe_float(leg.get("remain_pct")),
+                "days_from_entry": _days_between(entry_date, leg.get("date")),
             }
         )
     return out
 
 
+def _days_to_sell_reason(legs, reason: str) -> int | None:
+    for leg in legs or []:
+        if leg.get("reason") == reason:
+            d = leg.get("days_from_entry")
+            if d is not None:
+                return int(d)
+    return None
+
+
 def _enrich_round(r: dict, feat: pd.DataFrame) -> dict:
     snap = _snapshot_from_row(_feat_row_on(feat, r.get("entry_date")))
     status = r.get("status") or ("open" if not r.get("exit_date") else "closed")
+    sell_legs = _sanitize_sell_legs(r.get("sell_legs"), r.get("entry_date"))
     return {
         "account": r.get("account"),
         "entry_date": r.get("entry_date"),
@@ -218,7 +239,9 @@ def _enrich_round(r: dict, feat: pd.DataFrame) -> dict:
         "max_drawdown_pct": _safe_float(r.get("max_drawdown_pct")),
         "recovered": bool(r.get("recovered")),
         "days_entry_to_recover": r.get("days_entry_to_recover"),
-        "sell_legs": _sanitize_sell_legs(r.get("sell_legs")),
+        "days_to_week_upper": _days_to_sell_reason(sell_legs, "week_upper"),
+        "days_to_month_upper": _days_to_sell_reason(sell_legs, "month_upper"),
+        "sell_legs": sell_legs,
         "remain_shares": _safe_float(r.get("remain_shares")),
         "remain_pct": _safe_float(r.get("remain_pct")),
         "mark_price": _safe_float(r.get("mark_price")),
@@ -385,6 +408,15 @@ def _fmt_remain_pct(remain_pct) -> str:
         return "-"
 
 
+def _fmt_days(days) -> str:
+    if days is None:
+        return "-"
+    try:
+        return f"{int(days)}天"
+    except (TypeError, ValueError):
+        return "-"
+
+
 def _is_open_round(rr: dict) -> bool:
     return (rr.get("status") == "open") or (not rr.get("exit_date"))
 
@@ -423,19 +455,21 @@ def _round_row_cells(rr: dict, *, with_stock: bool = False, code: str = "", name
         f" {_fmt(rr.get('max_capital_dd_amt'), 0)}"
         f" ({_pct(rr.get('max_capital_dd_pct'))}) |"
         f" {recover_s} |"
-        f" {_pct(rr.get('max_drawdown_pct'))} |"
+        f" {_fmt_days(rr.get('days_to_week_upper'))} |"
+        f" {_fmt_days(rr.get('days_to_month_upper'))} |"
     )
 
 
 def _write_sell_legs_table(lines: list[str], rr: dict, *, heading: str) -> None:
-    """轮次下独立小表：卖出时间 / 原因 / 卖出价(不复权) / 涨幅 / 剩余持仓。"""
+    """轮次下独立小表：卖出时间 / 距买入 / 原因 / 卖出价(不复权) / 涨幅 / 剩余持仓。"""
     lines.append(f"**{heading}**")
     lines.append("")
-    lines.append("| 卖出时间 | 原因 | 卖出价 | 涨幅 | 剩余持仓 |")
-    lines.append("|---|---|---:|---:|---:|")
+    lines.append("| 卖出时间 | 距买入 | 原因 | 卖出价 | 涨幅 | 剩余持仓 |")
+    lines.append("|---|---:|---|---:|---:|---:|")
     for leg in rr.get("sell_legs") or []:
         lines.append(
             f"| {leg.get('date') or '-'} |"
+            f" {_fmt_days(leg.get('days_from_entry'))} |"
             f" {_sell_reason_label(leg.get('reason'))} |"
             f" {_fmt(leg.get('price'))} |"
             f" {_fmt_gain_pct(leg.get('gain_pct'))} |"
@@ -445,13 +479,14 @@ def _write_sell_legs_table(lines: list[str], rr: dict, *, heading: str) -> None:
         # 未卖出：无卖出价；涨幅按期末市价相对买入价估算
         lines.append(
             f"| 持有中 |"
+            f" - |"
             f" 未清仓 |"
             f" - |"
             f" {_fmt_gain_pct(rr.get('mark_gain_pct'))} |"
             f" {_fmt_remain_pct(rr.get('remain_pct'))} |"
         )
     elif not (rr.get("sell_legs") or []):
-        lines.append(f"| {rr.get('exit_date') or '-'} | - | - | - | 0% |")
+        lines.append(f"| {rr.get('exit_date') or '-'} | - | - | - | - | 0% |")
     lines.append("")
 
 
@@ -503,10 +538,11 @@ def _write_history_table(lines: list[str], bt: dict | None) -> None:
         return
     lines.append(
         "| 买点 | 状态 | 买入股息率 | 日%b | 周%b | 价/月中 | 硬 | ≥2×30Y | 分位 |"
-        " 连分 | 分红稳 | 现金流 | 市值 | 本金 | 收益率 | 最大亏损本金 | 回本天数 | 最大回撤 |"
+        " 连分 | 分红稳 | 现金流 | 市值 | 本金 | 收益率 | 最大亏损本金 | 回本天数 |"
+        " 周上间隔 | 月上间隔 |"
     )
     lines.append(
-        "|---|---|---:|---:|---:|---|---|---|---|---|---|---|---|---:|---:|---:|---:|---:|"
+        "|---|---|---:|---:|---:|---|---|---|---|---|---|---|---|---:|---:|---:|---:|---:|---:|"
     )
     for rr in rounds:
         lines.append(_round_row_cells(rr, with_stock=False))
@@ -556,10 +592,11 @@ def _write_all_rounds_table(lines: list[str], all_rows: list[dict]) -> None:
     lines.append("")
     lines.append(
         "| 代码 | 名称 | 买点 | 状态 | 买入股息率 | 日%b | 周%b | 价/月中 | 硬 | ≥2×30Y | 分位 |"
-        " 连分 | 分红稳 | 现金流 | 市值 | 本金 | 收益率 | 最大亏损本金 | 回本天数 | 最大回撤 |"
+        " 连分 | 分红稳 | 现金流 | 市值 | 本金 | 收益率 | 最大亏损本金 | 回本天数 |"
+        " 周上间隔 | 月上间隔 |"
     )
     lines.append(
-        "|---|---|---|---|---:|---:|---:|---|---|---|---|---|---|---|---|---:|---:|---:|---:|---:|"
+        "|---|---|---|---|---:|---:|---:|---|---|---|---|---|---|---|---|---:|---:|---:|---:|---:|---:|"
     )
     for rr in rounds:
         lines.append(
