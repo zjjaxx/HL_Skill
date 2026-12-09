@@ -17,23 +17,30 @@ from config import CACHE_DIR
 FIELDS_DAY = "date,code,open,high,low,close,volume,amount,turn,tradestatus,pctChg"
 
 # 空分红仍写表头，避免 0 字节毒缓存；也表示「已拉过、确无记录」
+# 业务列：生效日(除权日或公告日) + 税前每股现金 + 报告期 + 进度（含未除权预案）
 _EMPTY_DIV_COLS = [
     "code",
-    "dividPreNoticeDate",
-    "dividAgmPumDate",
-    "dividPlanAnnounceDate",
-    "dividPlanDate",
-    "dividRegistDate",
     "dividOperateDate",
-    "dividPayDate",
-    "dividStockMarket",
     "dividCashPsBeforeTax",
-    "dividCashPsAfterTax",
-    "dividStocksPs",
-    "dividCashStock",
-    "dividReserveToStockPs",
-    "dividReportDate",  # 东财 REPORT_DATE；BaoStock 无此字段时为空
+    "dividReportDate",
+    "dividProgress",
+    "dividImplemented",
 ]
+
+# 可计入股息率的进度；停止/取消排除
+_DIV_PROGRESS_OK = ("实施", "董事会", "股东大会", "预案")
+_DIV_PROGRESS_BAD = ("停止", "取消", "不分配", "未通过")
+
+
+def _dividend_progress_ok(prog: str) -> bool:
+    p = str(prog or "")
+    if any(x in p for x in _DIV_PROGRESS_BAD):
+        return False
+    return any(x in p for x in _DIV_PROGRESS_OK)
+
+
+def _dividend_implemented(prog: str) -> bool:
+    return "实施" in str(prog or "")
 
 _login_depth = 0
 
@@ -341,7 +348,7 @@ def dividend_cache_path(symbol: str) -> Path:
 
 
 def load_dividend_cache(symbol: str) -> pd.DataFrame | None:
-    """读取已带报告期的东财分红缓存；无效则 None。"""
+    """读取已带报告期+进度的东财分红缓存；旧缓存（无 dividProgress）视为失效。"""
     path = dividend_cache_path(symbol)
     if not _csv_usable(path, require_date=False):
         return None
@@ -349,15 +356,17 @@ def load_dividend_cache(symbol: str) -> pd.DataFrame | None:
         div = pd.read_csv(path)
     except Exception:
         return None
-    if not _report_dates_filled(div):
+    if "dividProgress" not in div.columns or not _report_dates_filled(div):
         return None
     return div
 
 
 def fetch_dividend_eastmoney(symbol: str, *, cache: bool = True) -> pd.DataFrame:
-    """东财分红 → BaoStock 兼容列（每股税前派息 + 报告期 REPORT_DATE）。
+    """东财分红 → 每股税前派息 + 报告期；含已公告未除权（董事会/股东大会/预案）。
 
-    cache=True 时读写 data/cache/{sh|sz}_xxxxxx/dividend.csv，供粗筛与回测复用。
+    dividOperateDate：已实施用除权日；未除权用 NOTICE_DATE（股息率 asof 可见日）。
+    dividImplemented：仅「实施*」为 True，现金入账只用这些行。
+    cache=True 时读写 data/cache/{sh|sz}_xxxxxx/dividend.csv。
     """
     if cache:
         hit = load_dividend_cache(symbol)
@@ -380,9 +389,8 @@ def fetch_dividend_eastmoney(symbol: str, *, cache: bool = True) -> pd.DataFrame
     rows = []
     for r in data:
         pretax = r.get("PRETAX_BONUS_RMB")
-        ex = r.get("EX_DIVIDEND_DATE")
         prog = str(r.get("ASSIGN_PROGRESS") or "")
-        if pretax is None or not ex or "实施" not in prog:
+        if pretax is None or not _dividend_progress_ok(prog):
             continue
         try:
             cash_ps = float(pretax) / 10.0
@@ -390,18 +398,36 @@ def fetch_dividend_eastmoney(symbol: str, *, cache: bool = True) -> pd.DataFrame
             continue
         if cash_ps <= 0:
             continue
+        implemented = _dividend_implemented(prog)
+        ex = r.get("EX_DIVIDEND_DATE")
+        notice = r.get("NOTICE_DATE")
+        # 已实施必须有除权日；未除权用公告日作为股息率生效日
+        if implemented:
+            if not ex:
+                continue
+            operate = str(ex)[:10]
+        else:
+            if not notice:
+                continue
+            operate = str(notice)[:10]
         report = r.get("REPORT_DATE")
         report_s = str(report)[:10] if report else None
+        # 例：光大年报已实施 10派0.70 → operate=除权日2026-07-30、implemented=True
+        #     光大中报董事会 10派0.81 → operate=公告日2026-08-29、implemented=False
         rows.append(
             {
+                # 如 sh.601818
                 "code": to_bs_code(symbol),
-                "dividOperateDate": str(ex)[:10],
-                "dividPayDate": str(r.get("PAY_CASH_DATE") or ex)[:10],
-                "dividCashPsBeforeTax": cash_ps,
-                "dividCashPsAfterTax": None,
-                "dividStocksPs": None,
-                "dividCashStock": r.get("IMPL_PLAN_PROFILE"),
-                "dividReportDate": report_s,
+                # 生效日：已实施=除权日，未实施=公告日；股息率 asof 用此字段
+                "dividOperateDate": operate,  # 例: 2026-07-30 / 2026-08-29
+                # 每股税前现金（元）= 东财每10股派息 / 10
+                "dividCashPsBeforeTax": cash_ps,  # 例: 0.70/10→0.07；0.81/10→0.081
+                # 财报报告期：定年报/中报归属
+                "dividReportDate": report_s,  # 例: 2025-12-31（年报）/ 2026-06-30（中报）
+                # 东财进度原文
+                "dividProgress": prog,  # 例: 实施分配 / 董事会决议通过
+                # 是否已实施；True 才现金入账，False 仅提前计入股息率
+                "dividImplemented": implemented,  # 例: True / False
             }
         )
     df = pd.DataFrame(rows) if rows else pd.DataFrame(columns=_EMPTY_DIV_COLS)
