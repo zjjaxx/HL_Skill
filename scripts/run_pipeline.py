@@ -4,7 +4,7 @@
 2) 拉 30Y 国债
 3) BaoStock 拉行情/分红
 4) 构建特征与信号
-5) 多账号回测 + PyBroker 对照
+5) 多账号回测
 """
 from __future__ import annotations
 
@@ -15,10 +15,10 @@ from pathlib import Path
 
 import pandas as pd
 
+from backtest_multi import run_multi
 from config import OUTPUT_DIR
 from fetch_bond_yield import load_or_scrape
 from screen_eastmoney import screen
-from backtest_pybroker import run_multi, run_pybroker
 
 
 def main() -> None:
@@ -30,13 +30,12 @@ def main() -> None:
         help="直接指定标的；为空则走东财筛选",
     )
     p.add_argument("--seed", nargs="*", default=["601318", "600519", "601088", "600900"])
-    p.add_argument("--start", default="2018-01-01")
+    p.add_argument("--start", default="2000-01-01")
     p.add_argument("--end", default=pd.Timestamp.today().strftime("%Y-%m-%d"))
     p.add_argument("--skip-screen", action="store_true")
     p.add_argument("--skip-browser", action="store_true")
     p.add_argument("--force-bond", action="store_true", help="忽略国债缓存重新抓取")
     p.add_argument("--n", type=int, default=0)
-    p.add_argument("--mode", choices=["pybroker", "multi", "both"], default="both")
     args = p.parse_args()
 
     report: dict = {"steps": []}
@@ -73,21 +72,12 @@ def main() -> None:
         symbols = list(args.seed)
         report["steps"].append({"screen": "skipped", "symbols": symbols})
 
-    out: dict = {"symbols": symbols, "start": args.start, "end": args.end}
-
-    if args.mode in ("multi", "both"):
-        out["multi"] = {}
-        for sym in symbols:
-            try:
-                out["multi"][sym] = run_multi(sym, args.start, args.end, n=args.n)
-            except Exception as e:
-                out["multi"][sym] = {"error": str(e)}
-
-    if args.mode in ("pybroker", "both"):
+    out: dict = {"symbols": symbols, "start": args.start, "end": args.end, "multi": {}}
+    for sym in symbols:
         try:
-            out["pybroker"] = run_pybroker(symbols, args.start, args.end)
+            out["multi"][sym] = run_multi(sym, args.start, args.end, n=args.n)
         except Exception as e:
-            out["pybroker"] = {"error": str(e)}
+            out["multi"][sym] = {"error": str(e)}
 
     report["result"] = out
     path = OUTPUT_DIR / "pipeline_report.json"
