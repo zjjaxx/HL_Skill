@@ -3,7 +3,7 @@ name: hongli-backtest
 description: >-
   红利布林策略：先查30Y国债，再用东财条件选股粗筛（市值>500亿、最新股息率≥2×30Y、
   行业白名单：银行/保险/电力/电信/铁路公路/燃气/油气；黑名单证券/航运等），
-  对每只股票跑策略全流程并落单票结果；今日买点置顶附判断条件。基于 pybroker、
+  对每只股票跑策略全流程并落单票结果；今日买点置顶附判断条件。基于自研多账号回测、
   BaoStock、opencli browser。在用户提到红利回测、今日选股、布林买点、条件选股、
   千亿高股息、多账号接单时使用。
 ---
@@ -22,7 +22,7 @@ description: >-
 cd /Users/zhengjiajun/zjj/learn/红利
 python3.12 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
-# 或：pip install "git+https://github.com/edtechre/pybroker.git@v2.0.2" baostock pandas numpy
+# 或：pip install baostock pandas numpy requests
 opencli doctor   # browser 抓东财前必须绿
 ```
 
@@ -71,8 +71,8 @@ python scripts/run_today_scan.py --no-browser --limit 10
 ## 回测流水线（可选）
 
 ```bash
-python scripts/run_pipeline.py --seed 601318 600900 601088 --start 2018-01-01
-python scripts/run_pipeline.py --skip-browser --seed 601318 --mode multi
+python scripts/run_pipeline.py --seed 601318 600900 601088 --start 2000-01-01
+python scripts/run_pipeline.py --skip-browser --seed 601318
 ```
 
 ### 分步脚本
@@ -82,8 +82,8 @@ python scripts/run_pipeline.py --skip-browser --seed 601318 --mode multi
 | 今日扫描 | `python scripts/run_today_scan.py` |
 | 国债 | `python scripts/fetch_bond_yield.py --force`（API→browser 重试，失败报错） |
 | 条件选股粗筛 | `python scripts/screen_xuangu.py --bond-yield <真实30Y>` |
-| 行情/特征（单票） | `python scripts/build_features.py 601318 --start 2018-01-01` |
-| 回测 | `python scripts/backtest_pybroker.py 601318 --mode both --start 2018-01-01` |
+| 行情/特征（单票） | `python scripts/build_features.py 601318`（固定从 2000） |
+| 回测 | `python scripts/backtest_multi.py 601318 --start 2000-01-01` |
 
 ## Agent 执行约定
 
@@ -105,6 +105,7 @@ python scripts/run_pipeline.py --skip-browser --seed 601318 --mode multi
 - `run_today_scan.py` — **今日扫描主入口**
 - `build_features.py` / `signals.py` / `fundamental.py` / `dividend_yield.py` — 策略复算
 - `fetch_baostock.py` — 日线 qfq/raw、分红
+- `multi_account.py` / `backtest_multi.py` — 多账号回测
 - `run_pipeline.py` — 回测端到端
 
 ## 验收
