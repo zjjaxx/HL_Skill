@@ -297,6 +297,19 @@ def _parse_cache_end(path: Path, start: str) -> str | None:
     return name[len(prefix) : -len(".csv")]
 
 
+def _only_weekend_gap(last_ts: pd.Timestamp, end_ts: pd.Timestamp) -> bool:
+    """(last, end] 是否全是周六/日。工作日缺口可能缺行情，不能当「无新K」复用。"""
+    d = last_ts.normalize() + pd.Timedelta(days=1)
+    end = end_ts.normalize()
+    if d > end:
+        return True
+    while d <= end:
+        if d.weekday() < 5:  # Mon–Fri
+            return False
+        d += pd.Timedelta(days=1)
+    return True
+
+
 def _resolve_cached_kline_paths(
     out_dir: Path, start: str, end: str
 ) -> tuple[Path, Path] | None:
@@ -306,6 +319,8 @@ def _resolve_cached_kline_paths(
     优先精确匹配 qfq_{start}_{end}.csv；
     否则复用同 start 下 end 最新且缓存最后交易日已覆盖到请求 end
     （或缓存 end ≥ 请求 end）的文件，避免「换日历日就整段重拉」。
+    仅当请求 end=今天、且落后区间全是周末时，才允许「无新交易日」复用；
+    工作日落后必须重拉（旧逻辑用日历日≤4 会把周一缓存误复用到周四）。
     """
     exact_qfq = out_dir / f"qfq_{start}_{end}.csv"
     exact_raw = out_dir / f"raw_{start}_{end}.csv"
@@ -343,8 +358,11 @@ def _resolve_cached_kline_paths(
         # 文件内最后交易日已覆盖请求 end（含：请求日非交易日、缓存仍停在上一交易日）
         if last_ts >= end_ts:
             return qfq_path, raw_path
-        # 请求 end 为「今天」且缓存只落后日历日（周末/节假日）：避免无行情日重复全量拉取
-        if end_ts.normalize() == pd.Timestamp.today().normalize() and (end_ts - last_ts).days <= 4:
+        # 今天扫周末：周五缓存可复用；中间夹工作日则必须重拉
+        if (
+            end_ts.normalize() == pd.Timestamp.today().normalize()
+            and _only_weekend_gap(last_ts, end_ts)
+        ):
             return qfq_path, raw_path
     return None
 
