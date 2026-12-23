@@ -22,8 +22,8 @@ DIVIDEND_YEARS = 3
 # 分位诊断阈值（报告 yield_pctile_ok）；不进买入 hard_ok。卖出阶梯见 YIELD_LADDER_*
 YIELD_PERCENTILE_BUY = 0.80
 YIELD_HISTORY_MIN_YEARS = 5
-# 股息率历史分位样本起点（上市以来；卖出阶梯与报告用，取足够早覆盖 A 股）
-YIELD_SERIES_START = "2000-01-01"
+# 行情/回测/股息分位样本起点：对齐 30Y 国债序列首日，避免 2002 年前无国债数据
+YIELD_SERIES_START = "2002-01-04"
 TREASURY_YIELD_MULTIPLIER = 2.0
 # 分红稳定：近 N 年每股分红同比跌幅上限（允许多派/利润大增，只挡砍息过狠）
 DIVIDEND_STABLE_MAX_YOY_DROP = 0.30

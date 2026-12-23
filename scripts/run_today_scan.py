@@ -24,6 +24,7 @@ from config import (
     TREASURY_YIELD_MULTIPLIER,
     WEEK_PCTB_BUY_MAX,
     YIELD_PERCENTILE_BUY,
+    YIELD_SERIES_START,
 )
 from build_features import build_for_symbol
 from fetch_baostock import baostock_session, fetch_pair
@@ -738,8 +739,8 @@ def main() -> None:
     )
     p.add_argument(
         "--start",
-        default="2000-01-01",
-        help="已由 build_features 固定为 2000-01-01，传入无效",
+        default=YIELD_SERIES_START,
+        help=f"已由 build_features 固定为 {YIELD_SERIES_START}，传入无效",
     )
     p.add_argument("--end", default=pd.Timestamp.today().strftime("%Y-%m-%d"))
     p.add_argument("--min-cap-yi", type=float, default=MARKET_CAP_MIN_YI)

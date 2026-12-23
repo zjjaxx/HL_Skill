@@ -71,7 +71,7 @@ python scripts/run_today_scan.py --no-browser --limit 10
 ## 回测流水线（可选）
 
 ```bash
-python scripts/run_pipeline.py --seed 601318 600900 601088 --start 2000-01-01
+python scripts/run_pipeline.py --seed 601318 600900 601088 --start 2002-01-04
 python scripts/run_pipeline.py --skip-browser --seed 601318
 ```
 
@@ -82,8 +82,8 @@ python scripts/run_pipeline.py --skip-browser --seed 601318
 | 今日扫描 | `python scripts/run_today_scan.py` |
 | 国债 | `python scripts/fetch_bond_yield.py --force`（API→browser 重试，失败报错） |
 | 条件选股粗筛 | `python scripts/screen_xuangu.py --bond-yield <真实30Y>` |
-| 行情/特征（单票） | `python scripts/build_features.py 601318`（固定从 2000） |
-| 回测 | `python scripts/backtest_multi.py 601318 --start 2000-01-01` |
+| 行情/特征（单票） | `python scripts/build_features.py 601318`（固定从 2002-01-04） |
+| 回测 | `python scripts/backtest_multi.py 601318 --start 2002-01-04` |
 
 ## Agent 执行约定
 

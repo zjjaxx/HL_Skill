@@ -23,7 +23,7 @@ def build_for_symbol(
     bond: pd.DataFrame | None = None,
     market_cap_yi: float | None = None,
 ) -> pd.DataFrame:
-    """行情/分红/信号统一从 YIELD_SERIES_START（2000）到 end，不再按 start 切片。
+    """行情/分红/信号统一从 YIELD_SERIES_START（2002-01-04）到 end，不再按 start 切片。
 
     start 参数保留兼容，传入也会被忽略。
     """

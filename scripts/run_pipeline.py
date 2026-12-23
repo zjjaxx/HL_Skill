@@ -16,7 +16,7 @@ from pathlib import Path
 import pandas as pd
 
 from backtest_multi import run_multi
-from config import OUTPUT_DIR
+from config import OUTPUT_DIR, YIELD_SERIES_START
 from fetch_bond_yield import load_or_scrape
 from screen_eastmoney import screen
 
@@ -30,7 +30,7 @@ def main() -> None:
         help="直接指定标的；为空则走东财筛选",
     )
     p.add_argument("--seed", nargs="*", default=["601318", "600519", "601088", "600900"])
-    p.add_argument("--start", default="2000-01-01")
+    p.add_argument("--start", default=YIELD_SERIES_START)
     p.add_argument("--end", default=pd.Timestamp.today().strftime("%Y-%m-%d"))
     p.add_argument("--skip-screen", action="store_true")
     p.add_argument("--skip-browser", action="store_true")
