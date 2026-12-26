@@ -133,7 +133,85 @@ def _pct(v, digits: int = 2) -> str:
 
 
 def _cond_mark(ok) -> str:
+    if ok is None:
+        return "缺"
     return "✓" if ok else "✗"
+
+
+# 当日买点判定依赖的关键字段；缺了就不能当成正常扫描结果
+_KEY_LAST_COLS = (
+    "close",
+    "close_raw",
+    "low",
+    "bb_mid",
+    "pct_b",
+    "w_pct_b",
+    "m_bb_mid",
+    "div_yield_pct",
+    "bond_30y_pct",
+    "hard_ok",
+)
+_ASOF_LAG_DAYS = 3
+_BOND_LAG_DAYS = 7
+
+
+def collect_bond_issues(bond_df: pd.DataFrame | None, scan_end: str) -> list[str]:
+    if bond_df is None or bond_df.empty:
+        return ["国债序列为空"]
+    last = pd.Timestamp(bond_df["date"].max()).normalize()
+    end = pd.Timestamp(scan_end).normalize()
+    lag = int((end - last).days)
+    if lag > _BOND_LAG_DAYS:
+        return [
+            f"国债序列末日 {last.date()} 落后扫描日 {end.date()} 共 {lag} 天，"
+            "股息门槛沿用旧收益率"
+        ]
+    return []
+
+
+def collect_symbol_issues(
+    *,
+    feat: pd.DataFrame | None,
+    last: pd.Series | None,
+    asof: str | None,
+    scan_end: str,
+    backtest: dict | None,
+) -> list[str]:
+    issues: list[str] = []
+    if feat is None or len(feat) == 0 or last is None:
+        return ["特征表为空"]
+    if asof:
+        lag = int((pd.Timestamp(scan_end).normalize() - pd.Timestamp(asof).normalize()).days)
+        if lag > _ASOF_LAG_DAYS:
+            issues.append(f"行情末日 {asof} 落后扫描日 {scan_end} 共 {lag} 天")
+        elif lag < 0:
+            issues.append(f"行情末日 {asof} 晚于扫描日 {scan_end}")
+    missing = []
+    for col in _KEY_LAST_COLS:
+        v = last[col] if col in last.index else None
+        if v is None or pd.isna(v):
+            missing.append(col)
+    if missing:
+        issues.append("当日关键字段为空: " + ", ".join(missing))
+    if backtest and backtest.get("error"):
+        issues.append(f"回测失败: {backtest['error']}")
+    return issues
+
+
+def collect_report_issues(summary: dict) -> list[dict]:
+    rows: list[dict] = []
+    for msg in summary.get("scan_issues") or []:
+        rows.append({"scope": "扫描", "code": "-", "name": "-", "issue": msg})
+    for r in summary.get("all_results") or []:
+        code = r.get("code") or "-"
+        name = r.get("name") or "-"
+        if r.get("error"):
+            rows.append(
+                {"scope": "个股", "code": code, "name": name, "issue": f"扫描失败: {r['error']}"}
+            )
+        for msg in r.get("issues") or []:
+            rows.append({"scope": "个股", "code": code, "name": name, "issue": msg})
+    return rows
 
 
 def _feat_row_on(feat: pd.DataFrame, dt) -> pd.Series | None:
@@ -612,9 +690,29 @@ def _write_all_rounds_table(lines: list[str], all_rows: list[dict]) -> None:
     _write_rounds_sell_details(lines, rounds, with_stock=True)
 
 
+def _stock_has_issue(r: dict) -> bool:
+    return bool(r.get("error") or r.get("issues"))
+
+
+def _write_issue_block(lines: list[str], r: dict) -> None:
+    issues = list(r.get("issues") or [])
+    if r.get("error"):
+        issues = [f"扫描失败: {r['error']}"] + issues
+    if not issues:
+        return
+    lines.append("#### 出错标记")
+    lines.append("")
+    for msg in issues:
+        lines.append(f"- {msg}")
+    lines.append("")
+
+
 def _write_stock_section(lines: list[str], r: dict, *, heading: str) -> None:
+    if _stock_has_issue(r) and "出错" not in heading:
+        heading = f"{heading} · 出错"
     lines.append(f"### {heading}")
     lines.append("")
+    _write_issue_block(lines, r)
     if r.get("error"):
         lines.append(f"_失败：{r['error']}_")
         lines.append("")
@@ -631,18 +729,44 @@ def write_report_md(summary: dict, path: Path) -> None:
     all_rows = summary.get("all_results") or []
     lines: list[str] = []
 
+    issue_rows = collect_report_issues(summary)
+    n_issue_stocks = len(
+        {
+            r.get("code")
+            for r in all_rows
+            if _stock_has_issue(r)
+        }
+    )
+
     lines.append(f"# 红利今日扫描 {summary.get('asof', '')}")
     lines.append("")
+    bond_day = summary.get("bond_last_date") or "-"
     lines.append(
         f"- 30Y 国债：**{_fmt(summary.get('bond_30y_pct'))}%**"
+        f"（数据日 `{bond_day}`）"
         f" → 东财股息门槛 **{_fmt(summary.get('min_div_yield_pct'))}%**（×2）"
     )
     lines.append(f"- 市值门槛：>{_fmt(summary.get('min_cap_yi'), 0)} 亿")
     lines.append(
         f"- 东财条件选股：**{summary.get('n_xuangu', 0)}** 只"
         f" · 今日推荐 **{summary.get('n_buy_today', 0)}** 只"
+        f" · 出错/异常 **{len(issue_rows)}** 条"
+        f"（涉及个股 **{n_issue_stocks}** 只）"
     )
     lines.append("")
+    lines.append("## 0. 出错与异常数据")
+    lines.append("")
+    if not issue_rows:
+        lines.append("本次扫描未发现出错或异常数据。")
+        lines.append("")
+    else:
+        lines.append("| 范围 | 代码 | 名称 | 问题 |")
+        lines.append("|---|---|---|---|")
+        for row in issue_rows:
+            lines.append(
+                f"| {row['scope']} | {row['code']} | {row['name']} | {row['issue']} |"
+            )
+        lines.append("")
 
     if buy:
         lines.append("## 1. 今日推荐")
@@ -696,6 +820,9 @@ def scan_symbol(
             backtest = run_backtest(feat, code, start, end, n_accounts=n_accounts)
         except Exception as e:
             backtest = {"error": str(e)}
+    issues = collect_symbol_issues(
+        feat=feat, last=last, asof=asof, scan_end=end, backtest=backtest
+    )
 
     def _flag(col: str) -> bool | None:
         v = last.get(col)
@@ -721,6 +848,7 @@ def scan_symbol(
         "buy_today": bool(buy["conditions"]["buy_signal"]),
         "buy_conditions": buy,
         "backtest": backtest,
+        "issues": issues,
         "features_path": str(feat_path),
         "n_bars": int(len(feat)),
         "n_buy_exec_hist": int(feat["buy_exec"].fillna(False).sum())
@@ -820,20 +948,17 @@ def main() -> None:
                     skip_backtest=args.skip_backtest,
                 )
                 bt = res.get("backtest") or {}
-                print(
-                    json.dumps(
-                        {
-                            "step": 3,
-                            "done": code,
-                            "buy_today": res.get("buy_today"),
-                            "auto_n": bt.get("auto_n"),
-                            "pool_return": bt.get("pool_return"),
-                            "n_rounds": bt.get("n_rounds"),
-                        },
-                        ensure_ascii=False,
-                    ),
-                    flush=True,
-                )
+                done_payload = {
+                    "step": 3,
+                    "done": code,
+                    "buy_today": res.get("buy_today"),
+                    "auto_n": bt.get("auto_n"),
+                    "pool_return": bt.get("pool_return"),
+                    "n_rounds": bt.get("n_rounds"),
+                }
+                if res.get("issues"):
+                    done_payload["issues"] = res.get("issues")
+                print(json.dumps(done_payload, ensure_ascii=False), flush=True)
             except Exception as e:
                 res = {
                     "code": code,
@@ -841,24 +966,38 @@ def main() -> None:
                     "market_cap_yi": row.get("market_cap_yi"),
                     "em_div_yield_pct": row.get("em_div_yield_pct"),
                     "error": str(e),
+                    "issues": [f"扫描失败: {e}"],
                     "buy_today": False,
                 }
+                print(
+                    json.dumps(
+                        {"step": 3, "error": code, "message": str(e)},
+                        ensure_ascii=False,
+                    ),
+                    flush=True,
+                )
             results.append(res)
 
     buy_today = sorted([r for r in results if r.get("buy_today")], key=_sort_key)
     others = sorted([r for r in results if not r.get("buy_today")], key=_sort_key)
 
+    bond_last_date = str(pd.Timestamp(bond_df["date"].max()).date())
+    scan_issues = collect_bond_issues(bond_df, args.end)
+    all_results = buy_today + others
     summary = {
         "asof": args.end,
         "bond_30y_pct": bond_pct,
+        "bond_last_date": bond_last_date,
         "min_div_yield_pct": min_yield,
         "min_cap_yi": args.min_cap_yi,
         "n_xuangu": len(universe),
         "n_scanned": len(results),
         "n_buy_today": len(buy_today),
         "buy_today_first": buy_today,
-        "all_results": buy_today + others,
+        "all_results": all_results,
+        "scan_issues": scan_issues,
     }
+    issue_rows = collect_report_issues(summary)
     report_path = SCAN_DIR / "REPORT.md"
     write_report_md(summary, report_path)
     print(
@@ -870,6 +1009,8 @@ def main() -> None:
                     for x in buy_today
                 ],
                 "n_scanned": len(results),
+                "n_issues": len(issue_rows),
+                "issues": issue_rows,
                 "report": str(report_path),
             },
             ensure_ascii=False,

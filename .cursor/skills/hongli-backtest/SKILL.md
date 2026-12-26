@@ -52,7 +52,7 @@ python scripts/run_today_scan.py --no-browser --limit 10
 
 | 路径 | 内容 |
 |------|------|
-| `output/today_scan/REPORT.md` | **唯一报告**：①今日推荐（无则跳过）②东财粗筛全部个股详情+历史回测表 |
+| `output/today_scan/REPORT.md` | **唯一报告**：①出错与异常数据（有则置顶）②今日推荐（无则跳过）③东财粗筛全部个股详情+历史回测表 |
 | `output/features_{code}.csv` | 单票特征/信号（中间数据） |
 | `data/cache/cn_bond_30y.csv` | 国债序列 |
 | `data/cache/xuangu_universe.json` | 条件选股粗筛池 |
@@ -112,5 +112,5 @@ python scripts/run_pipeline.py --skip-browser --seed 601318
 
 - 粗筛候选均满足：市值>500亿 且 上一完成派息年股息率≥2×30Y 且行业白名单（银行/保险/电力/电信/铁路公路/燃气/油气；剔证券/航运/白酒等）
 - 每只候选有 `output/features_{code}.csv`
-- 仅输出 `REPORT.md`：有今日买点才写第1节；第2节覆盖全部粗筛股及历史回测表
+- 仅输出 `REPORT.md`：出错/异常数据置顶；有今日买点才写推荐节；其后覆盖全部粗筛股及历史回测表
 - 买入日须同时：硬门槛(不含买入分位) + 价≤当月forming中轨 + 周%b≤0.30 + 日低>中轨且 0.5<%b≤0.8；分位仍用于卖出阶梯
